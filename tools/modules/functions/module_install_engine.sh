@@ -126,11 +126,147 @@ _install_lsblk_raw() {
 	lsblk -b -d -o NAME,TYPE,SIZE,PHY-SEC,TRAN,ROTA,MODEL --json 2>/dev/null
 }
 
+# UFS logical units of every ufshcd host, one "<blk> <class>" line each:
+#   general - the install target, the largest LU of normal memory type that
+#             is no boot LU (JEDEC LUN 0 on RK3576 and Qualcomm boards)
+#   boot-a / boot-b - bBootLunID 1 / 2, where the BootROM reads the idblock
+#   aux     - any other LU (vendor config, Qualcomm XBL/firmware), never a target
+# The class comes from the unit descriptor in sysfs, with the LUN number as
+# fallback on kernels without it. [host] limits the output to that SCSI host
+# number. INSTALL_SYSFS lets tests feed a fake tree.
+install_ufs_luns() {
+	local sys="${INSTALL_SYSFS:-/sys}" only="${1:-}" host hid dev lun blk bid mem sz cls
+	local best best_sz
+	local -a out
+	for host in "$sys"/class/scsi_host/host*; do
+		[[ "$(cat "$host/proc_name" 2>/dev/null)" == ufshcd ]] || continue
+		hid="${host##*/host}"
+		[[ -z "$only" || "$hid" == "$only" ]] || continue
+		out=() best="" best_sz=0
+		for dev in "$sys"/class/scsi_device/"$hid":*; do
+			lun="${dev##*:}"
+			# Well-known LUs (0xC000 and up) have no block device.
+			[[ "$lun" =~ ^[0-9]+$ ]] && ((lun < 49152)) || continue
+			blk="$(ls "$dev/device/block" 2>/dev/null | head -1)"
+			[[ -n "$blk" ]] || continue
+			bid="$(cat "$dev/device/unit_descriptor/boot_lun_id" 2>/dev/null)"
+			mem="$(cat "$dev/device/unit_descriptor/lun_memory_type" 2>/dev/null)"
+			if [[ "$bid" =~ ^0x[0-9a-fA-F]+$ ]]; then
+				bid=$((bid))
+			else
+				bid=0
+				case "$lun" in 1) bid=1 ;; 2) bid=2 ;; esac
+			fi
+			case "$bid" in
+				1) cls=boot-a ;;
+				2) cls=boot-b ;;
+				*) cls=aux ;;
+			esac
+			sz="$(cat "$sys/block/$blk/size" 2>/dev/null)"
+			[[ "$sz" =~ ^[0-9]+$ ]] || sz=0
+			if [[ "$cls" == aux && ( -z "$mem" || $((mem)) -eq 0 ) ]] \
+				&& ((sz * 512 >= 1024 * 1024 * 1024 && sz > best_sz)); then
+				best="$blk" best_sz="$sz"
+			fi
+			out+=("$blk $cls")
+		done
+		for cls in "${out[@]}"; do
+			[[ "${cls% *}" == "$best" ]] && cls="$best general"
+			echo "$cls"
+		done
+	done
+}
+
+# True when a UFS device answered but has no general LU: the module is blank
+# and must be provisioned (e.g. over EDL on Qualcomm boards) first. A host
+# with no SCSI device at all has no module fitted, or its link failed.
+install_ufs_unprovisioned() {
+	local sys="${INSTALL_SYSFS:-/sys}" host hid
+	local -a devs
+	for host in "$sys"/class/scsi_host/host*; do
+		[[ "$(cat "$host/proc_name" 2>/dev/null)" == ufshcd ]] || continue
+		hid="${host##*/host}"
+		devs=("$sys"/class/scsi_device/"$hid":*)
+		[[ -e "${devs[0]}" ]] || continue
+		install_ufs_luns "$hid" | grep -q ' general$' || return 0
+	done
+	return 1
+}
+
+# SCSI host number of the ufshcd host that exposes block device <blk>.
+install_ufs_host_of() {
+	local sys="${INSTALL_SYSFS:-/sys}" host hid dev
+	for host in "$sys"/class/scsi_host/host*; do
+		[[ "$(cat "$host/proc_name" 2>/dev/null)" == ufshcd ]] || continue
+		hid="${host##*/host}"
+		for dev in "$sys"/class/scsi_device/"$hid":*; do
+			[[ -e "$dev/device/block/$1" ]] && { echo "$hid"; return 0; }
+		done
+	done
+	return 1
+}
+
+# True when <disk>, or the disk holding partition <disk>, is a UFS boot or
+# vendor LU: firmware storage, never an install target.
+install_ufs_reserved_lu() {
+	local sys="${INSTALL_SYSFS:-/sys}" blk="${1#/dev/}" hid p
+	for p in "$sys"/block/*/"$blk"; do
+		[[ -e "$p/start" ]] && { p="${p%/*}"; blk="${p##*/}"; }
+	done
+	hid="$(install_ufs_host_of "$blk")" || return 1
+	install_ufs_luns "$hid" | awk -v d="$blk" '$1 == d && $2 != "general" { f = 1 } END { exit !f }'
+}
+
+# True when u-boot can be written to the raw sectors of UFS general LU <blk>:
+# it holds an install whose partitions all start at or past the 16MiB reserve
+# (or the board's larger BOOTLOADER_RESERVED_MIB). Installs made before that
+# reserve start at 1MiB, where u-boot.itb at 8MiB would land inside the
+# filesystem. An LU without partitions is refused: a full install writes
+# the bootloader there.
+install_ufs_uboot_room() {
+	local blk="$1" floor=16 starts start parts=0
+	[[ "${BOOTLOADER_RESERVED_MIB:-}" =~ ^[0-9]+$ ]] && ((10#$BOOTLOADER_RESERVED_MIB > floor)) \
+		&& floor=$((10#$BOOTLOADER_RESERVED_MIB))
+	# The on-disk table, not the kernel's view. partx counts 512-byte sectors.
+	starts="$(partx --show --noheadings -o START "/dev/$blk" 2>/dev/null)" || return 1
+	for start in $starts; do
+		[[ "$start" =~ ^[0-9]+$ ]] || return 1
+		parts=1
+		((start * 512 >= floor * 1024 * 1024)) || return 1
+	done
+	((parts))
+}
+
+# The UFS boot LU the BootROM reads, as /dev/<blk>, on the same host as
+# general LU [blk] (the first UFS host without it): the one bBootLunEn selects,
+# boot LU A when the attribute is unreadable. Empty when there is none or
+# bBootLunEn is 0 (boot disabled, the BootROM reads no boot LU).
+install_ufs_boot_lun() {
+	local sys="${INSTALL_SYSFS:-/sys}" host hid="" en want=boot-a blk cls
+	if [[ -n "${1:-}" ]]; then
+		hid="$(install_ufs_host_of "$1")" || return 0
+	else
+		for host in "$sys"/class/scsi_host/host*; do
+			[[ "$(cat "$host/proc_name" 2>/dev/null)" == ufshcd ]] && { hid="${host##*/host}"; break; }
+		done
+		[[ -n "$hid" ]] || return 0
+	fi
+	en="$(cat "$(readlink -f "$sys/class/scsi_host/host$hid/device")/../attributes/boot_lun_enabled" 2>/dev/null)"
+	if [[ "$en" =~ ^0x[0-9a-fA-F]+$ ]]; then
+		(($((en)) == 0)) && return 0
+		(($((en)) == 2)) && want=boot-b
+	fi
+	while read -r blk cls; do
+		[[ "$cls" == "$want" ]] && { echo "/dev/$blk"; return 0; }
+	done < <(install_ufs_luns "$hid")
+}
+
 install_detect_targets() {
-	# install_detect_targets [root_disk] [lsblk_json]
+	# install_detect_targets [root_disk] [lsblk_json] [ufs_luns]
 	# Emit one TAB-separated record per candidate whole disk:
 	#   name <TAB> role <TAB> size_bytes <TAB> sector_size <TAB> bus <TAB> rota <TAB> model
-	# role in {nvme,mmc,usb,sata,disk}. The disk hosting the running rootfs
+	# role in {nvme,mmc,ufs,usb,sata,disk}. ufs_luns is install_ufs_luns output:
+	# the general UFS LU gets role ufs, the boot and vendor LUs are dropped. The disk hosting the running rootfs
 	# (root_disk, a bare kernel name such as "mmcblk0") is excluded, as is SPI/MTD
 	# flash (mtdblockN) - a boot device, not a target; it is offered as the mtd
 	# boot mode once a real target is picked (see INSTALL_MTD_LIST).
@@ -138,14 +274,22 @@ install_detect_targets() {
 	local json="${2:-}"
 	[[ -z "$json" ]] && json="$(_install_lsblk_raw)"
 	[[ -z "$json" ]] && return "$INSTALL_EX_NODEV"
+	# After lsblk: every LU it lists is then in the map.
+	local ufs
+	if (($# >= 3)); then ufs="$3"; else ufs="$(install_ufs_luns)"; fi
 
 	# Note: empty fields are emitted as "-" (never ""), because a `read` loop with
 	# IFS=$'\t' collapses consecutive tabs (tab is IFS-whitespace) and an empty
 	# column would shift every field after it.
-	echo "$json" | jq -r --arg root "$root_disk" '
-		.blockdevices[]?
+	echo "$json" | jq -r --arg root "$root_disk" --arg ufs "$ufs" '
+		( [ $ufs | splits("\n") | select(length > 0) | split(" ")
+			| { key: .[0], value: .[1] } ] | from_entries ) as $u
+		| .blockdevices[]?
 		| select(.type == "disk")
 		| select(.name != $root)
+		# UFS boot LUs hold the BootROM idblock and vendor LUs hold firmware
+		# (Qualcomm XBL and friends): only the general LU is a target.
+		| select(($u[.name] // "general") == "general")
 		# Drop pseudo/virtual block devices that are never install targets:
 		# zram (compressed RAM swap), ram disks, loop, optical (sr), floppy (fd),
 		# and device-mapper (dm-) nodes.
@@ -161,7 +305,8 @@ install_detect_targets() {
 		| select(.name | test("^mtdblock[0-9]+$") | not)
 		| { n: .name, t: (.tran // ""), sz: (.size // 0),
 			ps: (."phy-sec" // 512), ro: (.rota // false), md: ((.model // "") | gsub("\t"; " ")) }
-		| .role = ( if   (.n | test("^nvme"))     then "nvme"
+		| .role = ( if   $u[.n] == "general"     then "ufs"
+			elif (.n | test("^nvme"))     then "nvme"
 			elif (.n | test("^mmcblk"))   then "mmc"
 			elif (.t == "usb")            then "usb"
 			elif (.t == "sata" or .t == "ata") then "sata"
@@ -177,7 +322,10 @@ install_detect_targets() {
 # ---- partition planning (pure) ---------------------------------------------
 
 install_plan_layout() {
-	# install_plan_layout <boot_mode> <fs> <is_uefi> <capacity_bytes> <sector_size> [has_swap] [table_pref]
+	# install_plan_layout <boot_mode> <fs> <is_uefi> <capacity_bytes> <sector_size> [has_swap] [table_pref] [crypt]
+	#
+	# crypt (0|1): the root is LUKS-encrypted. The bootloader cannot read it, so
+	# every mode that keeps /boot on the root gets an ext4 /boot partition.
 	#
 	# table_pref (gpt|msdos): preferred partition table when capacity/sector/uefi
 	# don't force GPT - used to replicate the running image's table type on an
@@ -199,7 +347,7 @@ install_plan_layout() {
 	#   part=<role>:<size>:<fstype>:<flags>       (one line per partition, in order)
 	# where size is an absolute "<N>MiB" or "100%" (fill), and flags is a
 	# comma-separated subset of {esp,boot,bios_grub} ("" for none). Pure: no device I/O.
-	local boot_mode="$1" fs="$2" is_uefi="$3" cap="${4:-0}" sec="${5:-512}" has_swap="${6:-0}" table_pref="${7:-}"
+	local boot_mode="$1" fs="$2" is_uefi="$3" cap="${4:-0}" sec="${5:-512}" has_swap="${6:-0}" table_pref="${7:-}" crypt="${8:-0}"
 	local table
 	table="$(install_table_type "$is_uefi" "$cap" "$sec" "$table_pref")"
 
@@ -209,6 +357,7 @@ install_plan_layout() {
 			# ESP is mandatory and the table is always GPT for UEFI.
 			table="gpt"
 			parts+=("esp:512MiB:vfat:esp,boot")
+			[[ "$crypt" == 1 ]] && parts+=("boot:1024MiB:ext4:")
 			parts+=("root:100%:${fs}:")
 			;;
 		bios)
@@ -217,6 +366,10 @@ install_plan_layout() {
 			# the post-MBR gap, so the root partition just carries the boot flag.
 			if [[ "$table" == "gpt" ]]; then
 				parts+=("biosboot:1MiB::bios_grub")
+				[[ "$crypt" == 1 ]] && parts+=("boot:1024MiB:ext4:")
+				parts+=("root:100%:${fs}:")
+			elif [[ "$crypt" == 1 ]]; then
+				parts+=("boot:1024MiB:ext4:boot")
 				parts+=("root:100%:${fs}:")
 			else
 				parts+=("root:100%:${fs}:boot")
@@ -230,8 +383,8 @@ install_plan_layout() {
 			# on the current SD/eMMC for "standalone" (so no raw reservation on
 			# this disk, 1MiB offset) - which is handled at the start-offset
 			# step, not here; the partition shape is identical.
-			if [[ "$fs" == "btrfs" || "$fs" == "f2fs" ]]; then
-				# u-boot cannot read btrfs/f2fs -> a dedicated ext4 /boot.
+			if [[ "$fs" == "btrfs" || "$fs" == "f2fs" || "$crypt" == 1 ]]; then
+				# u-boot cannot read btrfs/f2fs or LUKS -> a dedicated ext4 /boot.
 				parts+=("boot:512MiB:ext4:boot")
 				[[ "$has_swap" == "1" ]] && parts+=("swap:256MiB:swap:")
 				parts+=("root:100%:${fs}:")
@@ -251,8 +404,15 @@ install_plan_layout() {
 			parts+=("storage:100%:ext4:")
 			;;
 		sd|mtd|ufs)
-			# Only the rootfs lands here; boot lives elsewhere.
-			parts+=("root:100%:${fs}:boot")
+			# Only the rootfs lands here; boot lives elsewhere. mtd and ufs
+			# u-boot read /boot from this disk, and cannot read btrfs, f2fs
+			# or LUKS: those roots need an ext4 /boot apart.
+			if [[ "$boot_mode" != sd && ( "$crypt" == 1 || "$fs" == btrfs || "$fs" == f2fs ) ]]; then
+				parts+=("boot:512MiB:ext4:boot")
+				parts+=("root:100%:${fs}:")
+			else
+				parts+=("root:100%:${fs}:boot")
+			fi
 			;;
 		native)
 			# No u-boot involved, so no raw-sector reservation and no ext4-boot-
@@ -526,10 +686,13 @@ install_transfer_rootfs() {
 		echo "${PIPESTATUS[0]}" >"$rc_file"
 	}
 	local rc; rc="$(cat "$rc_file")"; rm -f "$rc_file"
-	[[ "$rc" == "0" ]] || { install_log ERR "transfer: rsync exit $rc"; return "$INSTALL_EX_TRANSFER"; }
+	# Exit 24 means files vanished during the copy (normal on a live system).
+	[[ "$rc" == "0" || "$rc" == "24" ]] || { install_log ERR "transfer: rsync exit $rc"; return "$INSTALL_EX_TRANSFER"; }
 
 	# Second, quiet pass to catch files that changed during the first copy.
-	rsync -ax --delete --exclude-from="$exclude" "$src" "$dest" >>"$INSTALL_LOG" 2>&1 || true
+	rc=0
+	rsync -ax --delete --exclude-from="$exclude" "$src" "$dest" >>"$INSTALL_LOG" 2>&1 || rc=$?
+	[[ "$rc" == "0" || "$rc" == "24" ]] || { install_log ERR "transfer: second rsync pass exit $rc"; return "$INSTALL_EX_TRANSFER"; }
 }
 
 # ---- boot configuration -----------------------------------------------------
@@ -881,7 +1044,9 @@ install_grub_install() {
 }
 
 install_update_initramfs() {
-	# install_update_initramfs <rootfs_mount> <fs>
+	# install_update_initramfs <rootfs_mount> <fs> [force]
+	# force=1 rebuilds also for ext4: an encrypted target needs cryptsetup in
+	# the initramfs, and a copy of an encrypted system must lose it.
 	# Rebuild the target's initramfs so a module root filesystem (btrfs, f2fs)
 	# is actually present at boot. Armbian sets MODULES=list, which does NOT
 	# auto-include the root-fs module, and the installer inherits the source's
@@ -892,17 +1057,17 @@ install_update_initramfs() {
 	# shell with "mount ... failed: Invalid argument" - the btrfs module was
 	# simply missing from the initrd actually booted), so it is fatal - the
 	# caller must treat a non-zero return as an install failure, not a warning.
-	local rootfs="$1" fs="$2"
-	case "$fs" in ext2|ext3|ext4|vfat|msdos) return 0 ;; esac
+	local rootfs="$1" fs="$2" force="${3:-0}"
+	[[ "$force" == 1 ]] || case "$fs" in ext2|ext3|ext4|vfat|msdos) return 0 ;; esac
 	command -v chroot >/dev/null 2>&1 \
 		|| { install_log ERR "update-initramfs: no chroot on this system; $fs root would be unbootable"; return "$INSTALL_EX_BOOTCFG"; }
 	[[ -x "$rootfs/usr/sbin/update-initramfs" || -x "$rootfs/sbin/update-initramfs" ]] \
 		|| { install_log ERR "update-initramfs: not present in target; $fs root would be unbootable"; return "$INSTALL_EX_BOOTCFG"; }
 
 	# Force the fs module into the initramfs module list (list mode ships only
-	# what is listed here).
+	# what is listed here). ext4 and vfat are built in.
 	local modfile="$rootfs/etc/initramfs-tools/modules"
-	if [[ -f "$modfile" ]] && ! grep -qxF "$fs" "$modfile"; then
+	if [[ "$fs" != ext[234] && "$fs" != vfat && -f "$modfile" ]] && ! grep -qxF "$fs" "$modfile"; then
 		echo "$fs" >>"$modfile"
 	fi
 
@@ -1198,14 +1363,14 @@ install_create_free_partition() {
 	# Does NOT relabel or wipe - existing partitions are preserved.
 	local disk="$1" fs="$2" hint
 	hint="$(_install_parted_fs_hint "$fs")"
-	# Largest free block (MiB) from parted's free-space report - track its END too.
-	local fstart fend fsize best_start="" best_end="" best_size=0
-	while IFS=: read -r _ fstart fend fsize _; do
-		[[ "$fsize" == *MiB ]] || continue
-		local s="${fstart%MiB}" e="${fend%MiB}" z="${fsize%MiB}"
-		s="${s%.*}"; e="${e%.*}"; z="${z%.*}"
-		if (( z > best_size )); then best_size="$z"; best_start="$s"; best_end="$e"; fi
-	done < <(parted -sm "$disk" unit MiB print free 2>/dev/null | grep ':free;$')
+	# Largest free block, aligned to 1 MiB. Use sectors: parted rounds MiB output,
+	# so a block that starts one sector past a MiB boundary looks aligned.
+	local ss best_start="" best_end=""
+	ss="$(LC_ALL=C parted -sm "$disk" unit s print 2>/dev/null | awk -F: 'NR == 2 { print $4 }')"
+	[[ "$ss" =~ ^[0-9]+$ ]] && (( ss > 0 )) \
+		|| { install_log ERR "create_free: cannot read the sector size of $disk"; return "$INSTALL_EX_PARTITION"; }
+	read -r best_start best_end < <(LC_ALL=C parted -sm "$disk" unit s print free 2>/dev/null \
+		| _install_largest_free_sectors $(( 1048576 / ss )))
 	[[ -n "$best_start" ]] || { install_log ERR "create_free: no free space on $disk"; return "$INSTALL_EX_NOSPACE"; }
 
 	# Record existing partition numbers: parted numbers by creation order but
@@ -1219,8 +1384,8 @@ install_create_free_partition() {
 	# collide with a trailing partition and force parted to clamp/prompt.
 	local -a mkpart_args=(mkpart primary)
 	[[ -n "$hint" ]] && mkpart_args+=("$hint")
-	mkpart_args+=("${best_start}MiB" "${best_end}MiB")
-	printf 'Yes\nYes\n' | parted ---pretend-input-tty -a optimal "$disk" unit MiB "${mkpart_args[@]}" >>"$INSTALL_LOG" 2>&1 \
+	mkpart_args+=("${best_start}s" "${best_end}s")
+	parted -s -a optimal "$disk" unit s "${mkpart_args[@]}" >>"$INSTALL_LOG" 2>&1 \
 		|| { install_log ERR "create_free: mkpart failed"; return "$INSTALL_EX_PARTITION"; }
 	partprobe "$disk" >>"$INSTALL_LOG" 2>&1 || true
 	udevadm settle >>"$INSTALL_LOG" 2>&1 || true
@@ -1232,6 +1397,192 @@ install_create_free_partition() {
 	done < <(parted -sm "$disk" print 2>/dev/null | awk -F: '/^[0-9]/{print $1}')
 	[[ -n "$newnum" ]] || { install_log ERR "create_free: cannot identify the new partition"; return "$INSTALL_EX_PARTITION"; }
 	echo "$(_install_part_dev "$disk" "$newnum")"
+}
+
+# ---- dual-boot space --------------------------------------------------------
+
+_install_free_regions() {
+	# _install_free_regions < "parted -sm <disk> unit MiB print free" (C locale)
+	# Pure: echo "<start_mib> <end_mib> <size_mib>" for each free region of at
+	# least 8 MiB. The start rounds up and the end rounds down to whole MiB.
+	awk -F: '$NF == "free;" {
+		s = $2; e = $3; sub(/MiB/, "", s); sub(/MiB/, "", e)
+		s = int(s + 0.999); e = int(e)
+		if (e - s >= 8) print s, e, e - s
+	}'
+}
+
+_install_largest_free_sectors() {
+	# _install_largest_free_sectors <align> < "parted -sm <disk> unit s print free"
+	# Pure: echo "<start> <end>" (inclusive sectors) of the largest free region.
+	# The start rounds up and the end rounds down to <align> sectors.
+	# Regions under 8 MiB after alignment are ignored.
+	awk -F: -v a="$1" '$NF == "free;" {
+		s = $2; e = $3; sub(/s$/, "", s); sub(/s$/, "", e)
+		s = int((s + a - 1) / a) * a; e = int((e + 1) / a) * a - 1
+		if (e - s + 1 >= 8 * a && e - s > best) { best = e - s; bs = s; be = e }
+	} END { if (best) printf "%.0f %.0f\n", bs, be }'
+}
+
+install_free_regions() {
+	# install_free_regions <disk> - the free regions of <disk>, as _install_free_regions.
+	LC_ALL=C parted -sm "$1" unit MiB print free 2>/dev/null | _install_free_regions
+}
+
+install_largest_free_mib() {
+	# install_largest_free_mib <disk> - the size of the largest free region (MiB, 0 if none).
+	install_free_regions "$1" | awk 'BEGIN { m = 0 } $3 > m { m = $3 } END { print m }'
+}
+
+install_part_span() {
+	# install_part_span <disk> <partition> - echo "<start_mib> <end_mib>" of <partition>.
+	local pnum
+	pnum="$(grep -oE '[0-9]+$' <<<"$2")"
+	LC_ALL=C parted -sm "$1" unit MiB print 2>/dev/null | awk -F: -v p="$pnum" '$1 == p {
+		s = $2; e = $3; sub(/MiB/, "", s); sub(/MiB/, "", e); print int(s), int(e + 0.999); f = 1
+	} END { exit !f }'
+}
+
+install_free_region_at() {
+	# install_free_region_at <disk> <mib> - echo "<start> <end>" of the free
+	# region that starts within 1 MiB of <mib>. Fails when there is none.
+	install_free_regions "$1" | awk -v m="$2" '$1 >= m - 1 && $1 <= m + 1 { print $1, $2; f = 1; exit } END { exit !f }'
+}
+
+install_free_region_over() {
+	# install_free_region_over <disk> <mib> - echo "<start> <end>" of the free
+	# region that holds <mib> (1 MiB slack at the start). Fails when there is none.
+	install_free_regions "$1" | awk -v m="$2" '$1 <= m + 1 && $2 > m { print $1, $2; f = 1; exit } END { exit !f }'
+}
+
+_install_linux_parts() {
+	# _install_linux_parts <lsblk_json>
+	# Pure: the partitions of another Linux (Armbian) install, which dual-boot can
+	# replace. Not the ESP, not a Windows partition (Microsoft type, NTFS,
+	# BitLocker, recovery). Echo "<dev>\t<size_bytes>\t<fstype>\t<label>" per partition.
+	# editorconfig-checker-disable
+	printf '%s' "$1" | jq -r '
+		.blockdevices[]?.children[]?
+		| select(((.parttypename // "") | test("EFI|Microsoft|recovery|BIOS boot"; "i")) | not)
+		| select((.fstype // "") | test("^(vfat|ntfs|BitLocker)$"; "i") | not)
+		| select(((.fstype // "") | test("^(ext[234]|btrfs|f2fs|xfs|crypto_LUKS|swap)$"))
+		         or ((.parttypename // "") | test("Linux"; "i")))
+		| [.name, (.size | tostring), (.fstype // ""), (.label // "")] | @tsv'
+	# editorconfig-checker-enable
+}
+
+install_linux_parts() {
+	# install_linux_parts <disk> - _install_linux_parts for <disk>.
+	_install_linux_parts "$(lsblk -b -po NAME,FSTYPE,PARTTYPENAME,SIZE,LABEL --json "$1" 2>/dev/null)"
+}
+
+install_linux_groups() {
+	# install_linux_groups <disk> - the Linux partitions of <disk>, adjacent ones
+	# in one group: an install with /boot and root is one choice. Echo
+	# "<dev>[,<dev>...]\t<size_bytes>\t<fstype>[+<fstype>...]" per group, in disk order.
+	local disk="$1" dev size fs label span
+	while IFS=$'\t' read -r dev size fs label; do
+		[[ -n "$dev" ]] || continue
+		span="$(install_part_span "$disk" "$dev")" || continue
+		echo "$span $dev $size ${fs:--}"
+	done < <(install_linux_parts "$disk") | sort -n | _install_group_adjacent
+}
+
+_install_group_adjacent() {
+	# Pure: read "<start> <end> <dev> <size> <fs>" sorted by start; join the
+	# partitions that touch (start <= previous end + 1 MiB).
+	awk 'BEGIN { OFS = "\t" }
+		NR > 1 && $1 <= pe + 1 { devs = devs "," $3; sz += $4; fss = fss "+" $5; pe = $2; next }
+		NR > 1 { print devs, sz, fss }
+		{ devs = $3; sz = $4; fss = $5; pe = $2 }
+		END { if (NR) print devs, sz, fss }'
+}
+
+install_dualboot_needs_shrink() {
+	# install_dualboot_needs_shrink <disk> <want_bytes> - true when no free region holds <want_bytes>.
+	(( $(install_largest_free_mib "$1") * 1024 * 1024 < $2 ))
+}
+
+_install_mkpart() {
+	# _install_mkpart <disk> <start_mib> <end_mib> <fs> - create one partition
+	# and echo its device. parted numbers partitions by creation but lists them
+	# by position, so compare the numbers before and after.
+	local disk="$1" start="$2" end="$3" hint before n newnum=""
+	hint="$(_install_parted_fs_hint "$4")"
+	before="$(parted -sm "$disk" print 2>/dev/null | awk -F: '/^[0-9]/{print $1}')"
+	local -a args=(mkpart primary)
+	[[ -n "$hint" ]] && args+=("$hint")
+	args+=("${start}MiB" "${end}MiB")
+	printf 'Yes\nYes\n' | parted ---pretend-input-tty -a optimal "$disk" unit MiB "${args[@]}" >>"$INSTALL_LOG" 2>&1 \
+		|| { install_log ERR "mkpart: ${start}-${end}MiB on $disk failed"; return "$INSTALL_EX_PARTITION"; }
+	partprobe "$disk" >>"$INSTALL_LOG" 2>&1 || true
+	udevadm settle >>"$INSTALL_LOG" 2>&1 || true
+	while IFS= read -r n; do
+		grep -qxF "$n" <<<"$before" || { newnum="$n"; break; }
+	done < <(parted -sm "$disk" print 2>/dev/null | awk -F: '/^[0-9]/{print $1}')
+	[[ -n "$newnum" ]] || { install_log ERR "mkpart: cannot identify the new partition on $disk"; return "$INSTALL_EX_PARTITION"; }
+	n="$(_install_part_dev "$disk" "$newnum")"
+	# Old signatures (a replaced install) must not show through the new filesystem.
+	wipefs -aq "$n" >>"$INSTALL_LOG" 2>&1 || true
+	echo "$n"
+}
+
+_install_replace_region() {
+	# _install_replace_region <part_nums> < "parted -sm <disk> unit MiB print free" (C locale)
+	# Pure: echo "<start_mib> <end_mib>" of the free region after the removal of
+	# <part_nums> (comma-separated). Free space next to them joins the region.
+	# Fails when another partition lies between them.
+	awk -F: -v sel="$1" '
+		BEGIN { n = split(sel, a, ","); for (i = 1; i <= n; i++) want[a[i] + 0] = 1; lo = -1 }
+		/^[0-9]+:/ {
+			s = $2; e = $3; sub(/MiB/, "", s); sub(/MiB/, "", e); s += 0; e += 0
+			k++; S[k] = s; E[k] = e; F[k] = ($NF == "free;"); P[k] = $1 + 0
+			if (!F[k] && (P[k] in want)) { if (lo < 0 || s < lo) lo = s; if (e > hi) hi = e; found++ }
+		}
+		END {
+			if (found != n) exit 1
+			start = lo; end = hi
+			for (i = 1; i <= k; i++) {
+				if (!F[i] && !(P[i] in want) && S[i] < hi && E[i] > lo) exit 1
+				if (F[i] && E[i] >= lo - 1 && E[i] <= lo + 1) start = S[i]
+				if (F[i] && S[i] >= hi - 1 && S[i] <= hi + 1) end = E[i]
+			}
+			print int(start + 0.999), int(end)
+		}'
+}
+
+install_dualboot_fits() {
+	# install_dualboot_fits <crypt> <mib> - true when <mib> holds the Armbian
+	# partitions. crypt=1 needs more than the 2048 MiB /boot and 2048 MiB root.
+	if [[ "$1" == 1 ]]; then (( $2 > 2048 + 2048 )); else (( $2 > 0 )); fi
+}
+
+install_create_dualboot_parts() {
+	# install_create_dualboot_parts <disk> <start_mib> <end_mib> <fs> <crypt>
+	# Create the Armbian partitions in the free region start..end. crypt=1 adds
+	# an ext4 /boot of 2048 MiB first: GRUB cannot read the LUKS root. Echo
+	# "boot <dev>" (crypt only) and "root <dev>". Other partitions stay.
+	local disk="$1" start="$2" end="$3" fs="$4" crypt="${5:-0}" dev
+	if [[ "$crypt" == 1 ]]; then
+		install_dualboot_fits 1 $(( end - start )) || { install_log ERR "dualboot: ${start}-${end}MiB is too small for /boot and the root"; return "$INSTALL_EX_NOSPACE"; }
+		dev="$(_install_mkpart "$disk" "$start" $(( start + 2048 )) ext4)" || return
+		echo "boot $dev"
+		start=$(( start + 2048 ))
+	fi
+	dev="$(_install_mkpart "$disk" "$start" "$end" "$fs")" || return
+	echo "root $dev"
+}
+
+install_remove_partition() {
+	# install_remove_partition <disk> <partition> - delete <partition> and echo
+	# "<start_mib> <end_mib>" of the free region that now holds it.
+	local disk="$1" part="$2" span pnum
+	span="$(install_part_span "$disk" "$part")" || { install_log ERR "dualboot: cannot read $part on $disk"; return "$INSTALL_EX_PARTITION"; }
+	pnum="$(grep -oE '[0-9]+$' <<<"$part")"
+	parted -s "$disk" rm "$pnum" >>"$INSTALL_LOG" 2>&1 || { install_log ERR "dualboot: removing $part failed"; return "$INSTALL_EX_PARTITION"; }
+	partprobe "$disk" >>"$INSTALL_LOG" 2>&1 || true
+	udevadm settle >>"$INSTALL_LOG" 2>&1 || true
+	install_free_region_over "$disk" "${span%% *}" || { install_log ERR "dualboot: no free region where $part was"; return "$INSTALL_EX_PARTITION"; }
 }
 
 # ---- orchestration ----------------------------------------------------------
@@ -1391,6 +1742,216 @@ install_rewrite_rpi_cmdline() {
 	fi
 }
 
+# ---- root encryption (LUKS) -------------------------------------------------
+#
+# The same switches as the build framework (CRYPTROOT_*). The frontend sets
+# them. The engine reads them only in install_crypt_* and in the run_* steps.
+#   CRYPTROOT_ENABLE=yes          encrypt the root partition
+#   CRYPTROOT_PASSPHRASE          passphrase (unless CRYPTROOT_AUTOUNLOCK=yes)
+#   CRYPTROOT_AUTOUNLOCK=yes      unlock with a keyfile in the initramfs
+#   CRYPTROOT_SSH_UNLOCK=yes      dropbear in the initramfs, for a remote unlock
+#   CRYPTROOT_SSH_UNLOCK_PORT     dropbear port (default 2022)
+#   CRYPTROOT_SSH_UNLOCK_KEYS     authorized_keys for dropbear (default /root/.ssh/authorized_keys)
+#   CRYPTROOT_MAPPER              device-mapper name of the installed system (default armbian-root)
+#   INSTALL_CRYPT_OPEN            device-mapper name during the install (default armbian-target)
+#   CRYPTROOT_PARAMETERS          cryptsetup luksFormat options (default --pbkdf pbkdf2)
+# The installer makes a new key for each installation, so the first-boot
+# re-key (armbian-luks-rekey) of an image is not needed.
+
+install_crypt_enabled() { [[ "${CRYPTROOT_ENABLE:-no}" == yes ]]; }
+
+install_crypt_mode_ok() {
+	# install_crypt_mode_ok <boot_mode> - true when the mode can boot an
+	# encrypted root: the bootloader reads an unencrypted /boot. "sd" keeps the
+	# initramfs of the current media.
+	case "$1" in
+		uefi|uefi-dualboot|bios|emmc|spi|standalone|mtd|ufs|native|split-emmc) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+install_crypt_defaults() {
+	# Fill the build defaults. The engine and the frontend call it.
+	# The installed system always gets CRYPTROOT_MAPPER (armbian-root), also
+	# when the running system holds that name. The install opens the target
+	# as the first free armbian-target[-N]. Given names stay as they are.
+	: "${CRYPTROOT_MAPPER:=armbian-root}"
+	if [[ -z "${INSTALL_CRYPT_OPEN:-}" ]]; then
+		local n=1
+		INSTALL_CRYPT_OPEN=armbian-target
+		while [[ -e "/dev/mapper/$INSTALL_CRYPT_OPEN" ]]; do
+			n=$((n + 1))
+			INSTALL_CRYPT_OPEN="armbian-target-$n"
+		done
+	fi
+	: "${CRYPTROOT_PARAMETERS:=--pbkdf pbkdf2}"
+	: "${CRYPTROOT_SSH_UNLOCK:=no}"
+	: "${CRYPTROOT_SSH_UNLOCK_PORT:=2022}"
+	: "${CRYPTROOT_SSH_UNLOCK_KEYS:=/root/.ssh/authorized_keys}"
+	: "${CRYPTROOT_AUTOUNLOCK:=no}"
+}
+
+install_crypt_packages() {
+	# Echo the packages that the running system needs for the encrypted root.
+	# The rootfs copy carries them to the target.
+	local p
+	for p in cryptsetup cryptsetup-initramfs; do
+		dpkg -s "$p" 2>/dev/null | grep -q '^Status: install ok installed' || echo "$p"
+	done
+	if [[ "${CRYPTROOT_SSH_UNLOCK:-no}" == yes ]]; then
+		dpkg -s dropbear-initramfs 2>/dev/null | grep -q '^Status: install ok installed' || echo dropbear-initramfs
+	fi
+	return 0
+}
+
+# Overridable in tests. Impure: loads a kernel module.
+_install_dm_crypt_ok() {
+	[[ -d /sys/module/dm_crypt ]] || modprobe dm_crypt >/dev/null 2>&1
+}
+
+install_crypt_check() {
+	# install_crypt_check <boot_mode> - the pre-flight. Logs the reason and
+	# returns non-zero when the encrypted install cannot work. No changes.
+	local mode="$1" missing
+	install_crypt_defaults
+	install_crypt_mode_ok "$mode" \
+		|| { install_log ERR "crypt: boot mode '$mode' cannot boot an encrypted root"; return "$INSTALL_EX_USAGE"; }
+	[[ "$CRYPTROOT_MAPPER" =~ ^[A-Za-z0-9_-]+$ ]] \
+		|| { install_log ERR "crypt: bad mapper name '$CRYPTROOT_MAPPER'"; return "$INSTALL_EX_USAGE"; }
+	[[ "$INSTALL_CRYPT_OPEN" =~ ^[A-Za-z0-9_-]+$ ]] \
+		|| { install_log ERR "crypt: bad mapper name '$INSTALL_CRYPT_OPEN'"; return "$INSTALL_EX_USAGE"; }
+	[[ ! -e "/dev/mapper/$INSTALL_CRYPT_OPEN" ]] \
+		|| { install_log ERR "crypt: /dev/mapper/$INSTALL_CRYPT_OPEN exists; set another INSTALL_CRYPT_OPEN"; return "$INSTALL_EX_USAGE"; }
+	if [[ "$CRYPTROOT_AUTOUNLOCK" != yes && -z "${CRYPTROOT_PASSPHRASE:-}" ]]; then
+		install_log ERR "crypt: set a passphrase or the autounlock"
+		return "$INSTALL_EX_USAGE"
+	fi
+	if [[ "$CRYPTROOT_SSH_UNLOCK" == yes ]]; then
+		[[ "$CRYPTROOT_SSH_UNLOCK_PORT" =~ ^[0-9]+$ ]] \
+			|| { install_log ERR "crypt: bad SSH unlock port '$CRYPTROOT_SSH_UNLOCK_PORT'"; return "$INSTALL_EX_USAGE"; }
+		grep -qE '^(ssh|ecdsa|sk-)' "$CRYPTROOT_SSH_UNLOCK_KEYS" 2>/dev/null \
+			|| { install_log ERR "crypt: SSH unlock needs public keys in $CRYPTROOT_SSH_UNLOCK_KEYS"; return "$INSTALL_EX_USAGE"; }
+	fi
+	missing="$(install_crypt_packages | xargs)"
+	[[ -z "$missing" ]] \
+		|| { install_log ERR "crypt: install $missing first"; return "$INSTALL_EX_TOOL"; }
+	command -v cryptsetup >/dev/null 2>&1 \
+		|| { install_log ERR "crypt: cryptsetup missing"; return "$INSTALL_EX_TOOL"; }
+	if ! _install_dm_crypt_ok; then
+		# A kernel upgrade after boot removes the modules of the running kernel.
+		if [[ ! -d "/lib/modules/$(uname -r)" ]]; then
+			install_log ERR "crypt: no modules for the running kernel $(uname -r); reboot first"
+		else
+			install_log ERR "crypt: the running kernel has no dm_crypt"
+		fi
+		return "$INSTALL_EX_TOOL"
+	fi
+	return 0
+}
+
+install_crypt_format() {
+	# install_crypt_format <partition> <keyfile_out>
+	# LUKS-format <partition> and open it as /dev/mapper/$INSTALL_CRYPT_OPEN.
+	# With autounlock, write a new random keyfile to <keyfile_out>; the
+	# passphrase is not used then, as in the build.
+	local part="$1" keyfile="$2"
+	local -a params
+	read -r -a params <<<"$CRYPTROOT_PARAMETERS"
+	if [[ "$CRYPTROOT_AUTOUNLOCK" == yes ]]; then
+		( umask 077; head -c 64 /dev/urandom >"$keyfile" ) \
+			|| { install_log ERR "crypt: cannot write the keyfile"; return "$INSTALL_EX_FORMAT"; }
+		cryptsetup luksFormat -q "${params[@]}" "$part" "$keyfile" >>"$INSTALL_LOG" 2>&1 \
+			&& cryptsetup open --key-file "$keyfile" "$part" "$INSTALL_CRYPT_OPEN" >>"$INSTALL_LOG" 2>&1
+	else
+		printf '%s' "$CRYPTROOT_PASSPHRASE" | cryptsetup luksFormat -q "${params[@]}" --key-file - "$part" >>"$INSTALL_LOG" 2>&1 \
+			&& printf '%s' "$CRYPTROOT_PASSPHRASE" | cryptsetup open --key-file - "$part" "$INSTALL_CRYPT_OPEN" >>"$INSTALL_LOG" 2>&1
+	fi || { install_log ERR "crypt: LUKS format or open of $part failed"; return "$INSTALL_EX_FORMAT"; }
+	udevadm settle >>"$INSTALL_LOG" 2>&1 || true
+	[[ -b "/dev/mapper/$INSTALL_CRYPT_OPEN" ]] \
+		|| { install_log ERR "crypt: /dev/mapper/$INSTALL_CRYPT_OPEN missing after open"; return "$INSTALL_EX_FORMAT"; }
+	install_log INFO "crypt: $part is LUKS, open at /dev/mapper/$INSTALL_CRYPT_OPEN"
+}
+
+install_crypt_close() {
+	# Best effort: close the mapping that install_crypt_format opened.
+	install_crypt_enabled || return 0
+	[[ -e "/dev/mapper/${INSTALL_CRYPT_OPEN:-}" ]] && cryptsetup close "$INSTALL_CRYPT_OPEN" >>"$INSTALL_LOG" 2>&1
+	return 0
+}
+
+install_crypt_bootarg() {
+	# install_crypt_bootarg <boot_cfg_file> <luks_uuid> - the root= value for a
+	# boot config. armbianEnv.txt also gets cryptdevice=, as the build writes it.
+	case "$1" in
+		*/armbianEnv.txt) echo "/dev/mapper/$CRYPTROOT_MAPPER cryptdevice=UUID=$2:$CRYPTROOT_MAPPER" ;;
+		*)                echo "/dev/mapper/$CRYPTROOT_MAPPER" ;;
+	esac
+}
+
+install_source_crypt_names() {
+	# Echo the crypttab names of the running system's encrypted mounts (/ and
+	# /boot). The target must not inherit these entries. Impure: reads mounts.
+	local src name
+	for src in $(findmnt -no SOURCE --nofsroot / 2>/dev/null) $(findmnt -no SOURCE --nofsroot /boot 2>/dev/null); do
+		[[ "$src" == /dev/mapper/* ]] || continue
+		name="${src#/dev/mapper/}"
+		[[ "$(dmsetup info -c --noheadings -o uuid "$name" 2>/dev/null)" == CRYPT-* ]] && echo "$name"
+	done
+	return 0
+}
+
+install_crypt_configure_target() {
+	# install_crypt_configure_target <rootfs> <luks_partition> <keyfile>
+	# Write the target's crypttab, keyfile, initramfs and dropbear settings.
+	# Also drop what the copy took over from an encrypted running system.
+	# Without CRYPTROOT_ENABLE it only does the clean-up.
+	local rootfs="$1" part="$2" keyfile="${3:-}"
+	local crypttab="$rootfs/etc/crypttab" hook="$rootfs/etc/cryptsetup-initramfs/conf-hook" name
+
+	# The running system's entries name devices that the target does not boot.
+	if [[ -f "$crypttab" ]]; then
+		for name in $(install_source_crypt_names) ${CRYPTROOT_MAPPER:+"$CRYPTROOT_MAPPER"}; do
+			sed -i -E "/^[[:space:]]*${name}[[:space:]]/d" "$crypttab"
+		done
+	fi
+	# An image keyfile and its first-boot re-key do not belong to the target.
+	rm -f "$rootfs/etc/rootfs.key" "$rootfs/etc/rootfs.key.new" "$rootfs/etc/rootfs.key.old" \
+		"$rootfs/etc/systemd/system/multi-user.target.wants/armbian-luks-rekey.service"
+	[[ -f "$hook" ]] && sed -i '/^KEYFILE_PATTERN=\/etc\/rootfs\.key$/d' "$hook"
+
+	install_crypt_enabled || return 0
+	local uuid keyspec=none
+	uuid="$(blkid -s UUID -o value "$part" 2>/dev/null)"
+	[[ -n "$uuid" ]] || { install_log ERR "crypt: no UUID on $part"; return "$INSTALL_EX_BOOTCFG"; }
+	if [[ "$CRYPTROOT_AUTOUNLOCK" == yes ]]; then
+		keyspec=/etc/rootfs.key
+		install -m 600 "$keyfile" "$rootfs/etc/rootfs.key" \
+			|| { install_log ERR "crypt: cannot copy the keyfile"; return "$INSTALL_EX_BOOTCFG"; }
+		mkdir -p "$rootfs/etc/initramfs-tools/conf.d" "$(dirname "$hook")"
+		echo "UMASK=0077" >"$rootfs/etc/initramfs-tools/conf.d/key-umask.conf"
+		echo "KEYFILE_PATTERN=/etc/rootfs.key" >>"$hook"
+	fi
+	# "initramfs": the cryptsetup hook takes the entry. It cannot match it to
+	# an open device: the install opens the target as $INSTALL_CRYPT_OPEN.
+	echo "$CRYPTROOT_MAPPER UUID=$uuid $keyspec luks,initramfs" >>"$crypttab"
+	# Put cryptsetup into the initramfs, also when the hook cannot see the
+	# mapping from the install chroot.
+	mkdir -p "$(dirname "$hook")"
+	grep -q '^CRYPTSETUP=y' "$hook" 2>/dev/null || echo "CRYPTSETUP=y" >>"$hook"
+
+	if [[ "$CRYPTROOT_SSH_UNLOCK" == yes ]]; then
+		local dir="$rootfs/etc/dropbear/initramfs" conf=dropbear.conf
+		[[ -d "$dir" ]] || { dir="$rootfs/etc/dropbear-initramfs"; conf=config; }
+		[[ -d "$dir" ]] || { install_log ERR "crypt: dropbear-initramfs is not in the target"; return "$INSTALL_EX_BOOTCFG"; }
+		install -m 600 "$CRYPTROOT_SSH_UNLOCK_KEYS" "$dir/authorized_keys" \
+			|| { install_log ERR "crypt: cannot copy $CRYPTROOT_SSH_UNLOCK_KEYS"; return "$INSTALL_EX_BOOTCFG"; }
+		# Another port than the system's sshd avoids the "host key changed" warning.
+		sed -i '/^DROPBEAR_OPTIONS=/d' "$dir/$conf" 2>/dev/null
+		echo "DROPBEAR_OPTIONS=\"-I 100 -j -k -p ${CRYPTROOT_SSH_UNLOCK_PORT} -s -c cryptroot-unlock\"" >>"$dir/$conf"
+	fi
+	install_log INFO "crypt: target crypttab: $CRYPTROOT_MAPPER UUID=$uuid $keyspec luks,initramfs"
+}
+
 install_run_scenario() {
 	# install_run_scenario <boot_mode> <target_disk> <fs> <exclude_file> [uboot_dir]
 	#
@@ -1404,6 +1965,7 @@ install_run_scenario() {
 	# filters it from the menu, but refuse it here too so an explicit
 	# --target /dev/mtdblockN (or a TUI selection) can't repartition the SPI.
 	[[ "$disk" != /dev/mtdblock* ]] || { install_log ERR "scenario: '$disk' is SPI/MTD flash, not a valid install target"; return "$INSTALL_EX_NODEV"; }
+	! install_ufs_reserved_lu "$disk" || { install_log ERR "scenario: '$disk' is a UFS boot or vendor LU, not a valid install target"; return "$INSTALL_EX_NODEV"; }
 	! install_disk_in_use "$disk" || { install_log ERR "scenario: '$disk' is in use (mounted, swap, or lsblk failed) - refusing to modify it"; return "$INSTALL_EX_USAGE"; }
 	[[ -f "$exclude" ]] || { install_log ERR "scenario: exclude file '$exclude' missing"; return "$INSTALL_EX_TRANSFER"; }
 	# Pre-flight: confirm we can make the target bootable AND format it BEFORE
@@ -1423,10 +1985,17 @@ install_run_scenario() {
 	# between menu and run) rather than failing after partitioning.
 	[[ "$boot_mode" != mtd || -n "${INSTALL_MTD_LIST:-}" ]] \
 		|| { install_log ERR "scenario: mtd boot but no MTD/SPI device (INSTALL_MTD_LIST empty) - refusing to modify $disk"; return "$INSTALL_EX_NODEV"; }
+	[[ "$boot_mode" != ufs || -b "${INSTALL_UFS_BOOT_LUN:-}" ]] \
+		|| { install_log ERR "scenario: ufs boot but no UFS boot LU (INSTALL_UFS_BOOT_LUN '${INSTALL_UFS_BOOT_LUN:-}') - refusing to modify $disk"; return "$INSTALL_EX_NODEV"; }
 	install_check_fs_tools "$fs" >/dev/null \
 		|| { install_log ERR "scenario: mkfs.$fs not installed (need $(_install_fs_pkg "$fs")) - refusing to modify $disk"; return "$INSTALL_EX_TOOL"; }
 	install_fs_kernel_supported "$fs" \
 		|| { install_log ERR "scenario: running kernel cannot mount $fs (no driver) - refusing to modify $disk"; return "$INSTALL_EX_TOOL"; }
+	local crypt=0
+	if install_crypt_enabled; then
+		install_crypt_check "$boot_mode" || return
+		crypt=1
+	fi
 
 	# Geometry + firmware context feed the pure planner.
 	local cap sec is_uefi=0 has_swap=0
@@ -1446,9 +2015,9 @@ install_run_scenario() {
 			[[ -n "$table_pref" ]] && install_log INFO "scenario: inheriting source partition table '$table_pref' for $boot_mode" ;;
 	esac
 
-	local plan; plan="$(install_plan_layout "$boot_mode" "$fs" "$is_uefi" "$cap" "$sec" "$has_swap" "$table_pref")" \
+	local plan; plan="$(install_plan_layout "$boot_mode" "$fs" "$is_uefi" "$cap" "$sec" "$has_swap" "$table_pref" "$crypt")" \
 		|| { install_log ERR "scenario: planning failed"; return "$INSTALL_EX_PARTITION"; }
-	install_log INFO "scenario: $boot_mode on $disk (${cap}B, ${sec}B sectors) fs=$fs"$'\n'"$plan"
+	install_log INFO "scenario: $boot_mode on $disk (${cap}B, ${sec}B sectors) fs=$fs crypt=$crypt"$'\n'"$plan"
 
 	# Partition, then build the mkfs map + remember the role->device mapping.
 	local partmap; partmap="$(install_apply_partitions "$disk" "$plan")" || return "$INSTALL_EX_PARTITION"
@@ -1465,7 +2034,16 @@ install_run_scenario() {
 		esac
 	done <<<"$partmap"
 	[[ -b "$root_dev" ]] || { install_log ERR "scenario: no root partition created"; return "$INSTALL_EX_PARTITION"; }
-	install_make_filesystems "$mkfs_map" || return "$INSTALL_EX_FORMAT"
+	# LUKS: the filesystem goes into the opened mapping, not the partition.
+	local luks_dev="" keyfile=""
+	if [[ "$crypt" == 1 ]]; then
+		luks_dev="$root_dev"
+		keyfile="$(mktemp)" || return "$INSTALL_EX_FORMAT"
+		install_crypt_format "$luks_dev" "$keyfile" || { rm -f "$keyfile"; return "$INSTALL_EX_FORMAT"; }
+		root_dev="/dev/mapper/$INSTALL_CRYPT_OPEN"
+		mkfs_map="${mkfs_map/"root $luks_dev "/"root $root_dev "}"
+	fi
+	install_make_filesystems "$mkfs_map" || { install_crypt_close; rm -f "$keyfile"; return "$INSTALL_EX_FORMAT"; }
 
 	# The shipped exclude list drops /boot from the main rootfs rsync (it belongs
 	# on its own partition/tree, synced separately below). /boot is populated into
@@ -1474,8 +2052,8 @@ install_run_scenario() {
 	[[ "$boot_mode" == sd ]] && copy_boot=0
 
 	# Mount the freshly-formatted target.
-	local mp; mp="$(mktemp -d /mnt/armbian-install.XXXXXX)" || return "$INSTALL_EX_TRANSFER"
-	mount "$root_dev" "$mp" || { install_log ERR "scenario: mount root failed"; rmdir "$mp"; return "$INSTALL_EX_TRANSFER"; }
+	local mp; mp="$(mktemp -d /mnt/armbian-install.XXXXXX)" || { install_crypt_close; rm -f "$keyfile"; return "$INSTALL_EX_TRANSFER"; }
+	mount "$root_dev" "$mp" || { install_log ERR "scenario: mount root failed"; rmdir "$mp"; install_crypt_close; rm -f "$keyfile"; return "$INSTALL_EX_TRANSFER"; }
 	if [[ -n "$esp_dev" ]]; then mkdir -p "$mp/boot/efi"; fi
 
 	# One-shot loop so a failing step can `break` straight to teardown. The bar is
@@ -1530,7 +2108,9 @@ install_run_scenario() {
 			emmc|mtd|ufs|spi|standalone)
 				local env_file
 				if env_file="$(install_boot_cfg_file "$mp/boot")"; then
-					install_rewrite_bootcfg "$env_file" "$root_uuid" "$fs" \
+					local rootarg="$root_uuid"
+					[[ "$crypt" == 1 ]] && rootarg="$(install_crypt_bootarg "$env_file" "$(blkid -s UUID -o value "$luks_dev")")"
+					install_rewrite_bootcfg "$env_file" "$rootarg" "$fs" \
 						|| { install_log ERR "scenario: failed to point $env_file at new root $root_uuid"; rc=$INSTALL_EX_BOOTCFG; break; }
 				fi ;;
 			sd)
@@ -1575,10 +2155,13 @@ install_run_scenario() {
 				local cmdline="$mp/boot/firmware/cmdline.txt"
 				[[ -f "$cmdline" ]] \
 					|| { install_log ERR "scenario: native mode but $cmdline missing after boot copy"; rc=$INSTALL_EX_BOOTCFG; break; }
-				install_rewrite_rpi_cmdline "$cmdline" "$root_uuid" "$fs" \
-					|| { install_log ERR "scenario: failed to point target cmdline.txt ($cmdline) at new root $root_uuid"; rc=$INSTALL_EX_BOOTCFG; break; }
+				local rootarg="$root_uuid"
+				[[ "$crypt" == 1 ]] && rootarg="$(install_crypt_bootarg "$cmdline" "")"
+				install_rewrite_rpi_cmdline "$cmdline" "$rootarg" "$fs" \
+					|| { install_log ERR "scenario: failed to point target cmdline.txt ($cmdline) at new root $rootarg"; rc=$INSTALL_EX_BOOTCFG; break; }
 				local env_file="$mp/boot/armbianEnv.txt"
-				[[ -f "$env_file" ]] && install_rewrite_bootenv "$env_file" "$root_uuid" "$fs"
+				[[ "$crypt" == 1 ]] && rootarg="$(install_crypt_bootarg "$env_file" "$(blkid -s UUID -o value "$luks_dev")")"
+				[[ -f "$env_file" ]] && install_rewrite_bootenv "$env_file" "$rootarg" "$fs"
 				install_log INFO "scenario: pointed target cmdline.txt ($cmdline) at its own new root $root_uuid ($fs)" ;;
 		esac
 
@@ -1586,13 +2169,19 @@ install_run_scenario() {
 		# under MODULES=list. Only when the target owns its /boot. Fatal on
 		# failure - an unrebuilt initramfs means the target cannot boot at all,
 		# not a cosmetic problem to warn about and ship anyway.
+		# crypttab, keyfile and dropbear for a LUKS root. Also drops the entries
+		# of an encrypted running system, which the target cannot unlock.
+		install_crypt_configure_target "$mp" "$luks_dev" "$keyfile" || { rc=$INSTALL_EX_BOOTCFG; break; }
+		local initrd_force=0
+		{ [[ "$crypt" == 1 ]] || [[ -n "$(install_source_crypt_names)" ]]; } && initrd_force=1
 		if [[ "$copy_boot" == 1 ]]; then
-			install_update_initramfs "$mp" "$fs" || { rc=$INSTALL_EX_BOOTCFG; break; }
+			install_update_initramfs "$mp" "$fs" "$initrd_force" || { rc=$INSTALL_EX_BOOTCFG; break; }
 		fi
 
 		echo 95
-		# ESP must be mounted before GRUB runs.
-		[[ -n "$esp_dev" ]] && { mount "$esp_dev" "$mp/boot/efi" || { rc=$INSTALL_EX_BOOTLOADER; break; }; }
+		# ESP must be mounted before GRUB runs. A /boot partition hides the
+		# efi directory on the root, so create it again.
+		[[ -n "$esp_dev" ]] && { mkdir -p "$mp/boot/efi"; mount "$esp_dev" "$mp/boot/efi" || { rc=$INSTALL_EX_BOOTLOADER; break; }; }
 		# In sd mode the bootloader already lives on the current boot media (left
 		# untouched) and the boot env there was rewired above; writing u-boot to
 		# $disk would target the wrong device - e.g. the Rockchip bootrom cannot
@@ -1624,6 +2213,8 @@ install_run_scenario() {
 	mountpoint -q "$mp/boot" && umount "$mp/boot" 2>/dev/null
 	umount "$mp" 2>/dev/null
 	rmdir "$mp" 2>/dev/null
+	install_crypt_close
+	[[ -n "$keyfile" ]] && { shred -u "$keyfile" 2>/dev/null || rm -f "$keyfile"; }
 
 	[[ "$rc" == 0 ]] && install_log INFO "scenario: $boot_mode install to $disk completed"
 	return "$rc"
@@ -1644,6 +2235,8 @@ install_run_split() {
 	[[ -b "$root_disk" ]] || { install_log ERR "split: root device '$root_disk' is not a block device"; return "$INSTALL_EX_NODEV"; }
 	[[ "$root_disk" != /dev/mtdblock* ]] || { install_log ERR "split: root device '$root_disk' is SPI/MTD flash, not a valid install target"; return "$INSTALL_EX_NODEV"; }
 	[[ "$boot_disk" != "$root_disk" ]] || { install_log ERR "split: boot and root device must differ ('$boot_disk')"; return "$INSTALL_EX_USAGE"; }
+	! install_ufs_reserved_lu "$boot_disk" || { install_log ERR "split: boot device '$boot_disk' is a UFS boot or vendor LU, not a valid install target"; return "$INSTALL_EX_NODEV"; }
+	! install_ufs_reserved_lu "$root_disk" || { install_log ERR "split: root device '$root_disk' is a UFS boot or vendor LU, not a valid install target"; return "$INSTALL_EX_NODEV"; }
 	! install_disk_in_use "$boot_disk" || { install_log ERR "split: boot device '$boot_disk' is in use (mounted, swap, or lsblk failed) - refusing to modify it"; return "$INSTALL_EX_USAGE"; }
 	! install_disk_in_use "$root_disk" || { install_log ERR "split: root device '$root_disk' is in use (mounted, swap, or lsblk failed) - refusing to modify it"; return "$INSTALL_EX_USAGE"; }
 	[[ -f "$exclude" ]] || { install_log ERR "split: exclude file '$exclude' missing"; return "$INSTALL_EX_TRANSFER"; }
@@ -1654,6 +2247,11 @@ install_run_split() {
 		|| { install_log ERR "split: mkfs.$fs not installed (need $(_install_fs_pkg "$fs")) - refusing to modify $root_disk"; return "$INSTALL_EX_TOOL"; }
 	install_fs_kernel_supported "$fs" \
 		|| { install_log ERR "split: running kernel cannot mount $fs - refusing to modify $root_disk"; return "$INSTALL_EX_TOOL"; }
+	local crypt=0
+	if install_crypt_enabled; then
+		install_crypt_check split-emmc || return
+		crypt=1
+	fi
 
 	# Geometry for each device feeds the pure planner.
 	local bcap bsec rcap rsec
@@ -1690,10 +2288,19 @@ install_run_split() {
 		[[ "$role" == root ]] && { root_part="$dev"; mkfs_map+="root $dev $fs"$'\n'; }
 	done <<<"$rpartmap"
 	[[ -b "$boot_part" && -b "$root_part" ]] || { install_log ERR "split: expected boot+root partitions not created"; return "$INSTALL_EX_PARTITION"; }
-	install_make_filesystems "$mkfs_map" || return "$INSTALL_EX_FORMAT"
+	# LUKS: the filesystem goes into the opened mapping, not the partition.
+	local luks_dev="" keyfile=""
+	if [[ "$crypt" == 1 ]]; then
+		luks_dev="$root_part"
+		keyfile="$(mktemp)" || return "$INSTALL_EX_FORMAT"
+		install_crypt_format "$luks_dev" "$keyfile" || { rm -f "$keyfile"; return "$INSTALL_EX_FORMAT"; }
+		root_part="/dev/mapper/$INSTALL_CRYPT_OPEN"
+		mkfs_map="${mkfs_map/"root $luks_dev "/"root $root_part "}"
+	fi
+	install_make_filesystems "$mkfs_map" || { install_crypt_close; rm -f "$keyfile"; return "$INSTALL_EX_FORMAT"; }
 
-	local mp; mp="$(mktemp -d /mnt/armbian-install.XXXXXX)" || return "$INSTALL_EX_TRANSFER"
-	mount "$root_part" "$mp" || { install_log ERR "split: mount root $root_part failed"; rmdir "$mp"; return "$INSTALL_EX_TRANSFER"; }
+	local mp; mp="$(mktemp -d /mnt/armbian-install.XXXXXX)" || { install_crypt_close; rm -f "$keyfile"; return "$INSTALL_EX_TRANSFER"; }
+	mount "$root_part" "$mp" || { install_log ERR "split: mount root $root_part failed"; rmdir "$mp"; install_crypt_close; rm -f "$keyfile"; return "$INSTALL_EX_TRANSFER"; }
 
 	local rc=0
 	while :; do
@@ -1722,13 +2329,18 @@ install_run_split() {
 		# Point the eMMC boot config at the root that now lives on the target device.
 		local env_file
 		if env_file="$(install_boot_cfg_file "$mp/boot")"; then
-			install_rewrite_bootcfg "$env_file" "$root_uuid" "$fs" \
-				|| { install_log ERR "split: failed to point $env_file at root $root_uuid"; rc=$INSTALL_EX_BOOTCFG; break; }
+			local rootarg="$root_uuid"
+			[[ "$crypt" == 1 ]] && rootarg="$(install_crypt_bootarg "$env_file" "$(blkid -s UUID -o value "$luks_dev")")"
+			install_rewrite_bootcfg "$env_file" "$rootarg" "$fs" \
+				|| { install_log ERR "split: failed to point $env_file at root $rootarg"; rc=$INSTALL_EX_BOOTCFG; break; }
 		fi
 
+		install_crypt_configure_target "$mp" "$luks_dev" "$keyfile" || { rc=$INSTALL_EX_BOOTCFG; break; }
+		local initrd_force=0
+		{ [[ "$crypt" == 1 ]] || [[ -n "$(install_source_crypt_names)" ]]; } && initrd_force=1
 		# Module root fs (btrfs/f2fs) needs its driver in the eMMC /boot initramfs.
 		# Fatal on failure - see install_run_scenario's identical guard.
-		install_update_initramfs "$mp" "$fs" || { rc=$INSTALL_EX_BOOTCFG; break; }
+		install_update_initramfs "$mp" "$fs" "$initrd_force" || { rc=$INSTALL_EX_BOOTCFG; break; }
 
 		echo 95
 		# u-boot goes to the eMMC whole device (raw sectors), never the target.
@@ -1747,27 +2359,39 @@ install_run_split() {
 	mountpoint -q "$mp/boot" && umount "$mp/boot" 2>/dev/null
 	umount "$mp" 2>/dev/null
 	rmdir "$mp" 2>/dev/null
+	install_crypt_close
+	[[ -n "$keyfile" ]] && { shred -u "$keyfile" 2>/dev/null || rm -f "$keyfile"; }
 
 	[[ "$rc" == 0 ]] && install_log INFO "split: boot on $boot_disk, root on $root_disk completed"
 	return "$rc"
 }
 
 install_run_dualboot() {
-	# install_run_dualboot <disk> <fs> <exclude_file> <armbian_bytes> [uboot_dir]
+	# install_run_dualboot <disk> <fs> <exclude_file> <armbian_bytes> [replace_partitions]
 	#
-	# Non-destructive UEFI install alongside Windows: shrink the NTFS volume,
-	# create an Armbian partition in the freed tail, reuse the existing Windows
-	# ESP, and set up GRUB + os-prober dual-boot. The disk keeps its partition
-	# table and every existing partition.
-	local disk="$1" fs="$2" exclude="$3" want="$4"
+	# Non-destructive UEFI install alongside Windows. The Armbian space is, in
+	# this order: <replace_partitions> (adjacent partitions of another Linux
+	# install, comma-separated; <armbian_bytes> is then ignored), a free region
+	# of <armbian_bytes>, or space from shrinking
+	# the NTFS volume. Reuses the Windows ESP and sets up GRUB + os-prober.
+	# CRYPTROOT_ENABLE=yes adds an ext4 /boot and a LUKS root. Windows, the
+	# ESP and the partition table stay.
+	local disk="$1" fs="$2" exclude="$3" want="$4" replace="${5:-}"
 	[[ -b "$disk" ]] || { install_log ERR "dualboot: '$disk' not a block device"; return "$INSTALL_EX_NODEV"; }
+	! install_ufs_reserved_lu "$disk" || { install_log ERR "dualboot: '$disk' is a UFS boot or vendor LU, not a valid install target"; return "$INSTALL_EX_NODEV"; }
 	[[ -f "$exclude" ]] || { install_log ERR "dualboot: exclude '$exclude' missing"; return "$INSTALL_EX_TRANSFER"; }
-	[[ "$want" =~ ^[0-9]+$ && "$want" -gt 0 ]] || { install_log ERR "dualboot: bad size '$want'"; return "$INSTALL_EX_USAGE"; }
+	if [[ -z "$replace" ]]; then
+		[[ "$want" =~ ^[0-9]+$ && "$want" -gt 0 ]] || { install_log ERR "dualboot: bad size '$want'"; return "$INSTALL_EX_USAGE"; }
+	fi
 	! install_disk_in_use "$disk" || { install_log ERR "dualboot: '$disk' is in use (mounted, swap, or lsblk failed) - refusing to modify it"; return "$INSTALL_EX_USAGE"; }
-	command -v ntfsresize >/dev/null 2>&1 || { install_log ERR "dualboot: ntfsresize missing - install the ntfs-3g package"; return "$INSTALL_EX_TOOL"; }
 	install_check_fs_tools "$fs" >/dev/null || { install_log ERR "dualboot: mkfs.$fs not installed (need $(_install_fs_pkg "$fs")) - refusing to modify $disk"; return "$INSTALL_EX_TOOL"; }
 	install_fs_kernel_supported "$fs" || { install_log ERR "dualboot: running kernel cannot mount $fs (no driver) - refusing to modify $disk"; return "$INSTALL_EX_TOOL"; }
 	command -v grub-install >/dev/null 2>&1 || { install_log ERR "dualboot: grub-install missing - refusing to modify $disk"; return "$INSTALL_EX_BOOTLOADER"; }
+	local crypt=0
+	if install_crypt_enabled; then
+		install_crypt_check uefi-dualboot || return
+		crypt=1
+	fi
 
 	# 1) locate the existing Windows ESP + NTFS volume (nothing is touched yet).
 	local wi esp win
@@ -1775,46 +2399,109 @@ install_run_dualboot() {
 	esp="$(sed -n 's/^esp=//p' <<<"$wi")"
 	win="$(sed -n 's/^windows=//p' <<<"$wi")"
 	install_log INFO "dualboot: ESP=$esp Windows=$win on $disk"
-	# Backstop for direct engine callers (the TUI/CLI already surface this to the
-	# user before we get here): refuse - before any change - if Windows can't be
-	# shrunk (BitLocker / unclean NTFS), logging the actionable reason.
-	local blocker; blocker="$(install_dualboot_blocker "$disk")" \
-		|| { install_log ERR "dualboot: cannot shrink Windows on $disk"$'\n'"$blocker"; return "$INSTALL_EX_PARTITION"; }
 
-	# 2) plan how far to shrink Windows to free <want> bytes.
-	local wsize wmin new_win plan
-	wsize="$(blockdev --getsize64 "$win")"
-	wmin="$(install_windows_min_bytes "$win")"
-	plan="$(install_dualboot_plan "$wsize" "$wmin" 0 "$want")" || return "$INSTALL_EX_NOSPACE"
-	new_win="$(sed -n 's/^shrink_to=//p' <<<"$plan")"
-
-	# 3) shrink Windows (only if we must eat into it).
-	if (( new_win < wsize )); then
-		install_shrink_windows "$disk" "$win" "$new_win" || return "$INSTALL_EX_PARTITION"
+	# 2) find the Armbian space. Nothing is changed before the last check.
+	local region="" need_mib=0
+	if [[ -n "$replace" ]]; then
+		local -a rparts
+		local rp rspan lo="" hi=0 linux
+		IFS=, read -r -a rparts <<<"$replace"
+		linux="$(install_linux_parts "$disk" | cut -f1)"
+		for rp in "${rparts[@]}"; do
+			grep -qxF "$rp" <<<"$linux" \
+				|| { install_log ERR "dualboot: $rp is not a Linux partition on $disk - refusing to replace it"; return "$INSTALL_EX_USAGE"; }
+			rspan="$(install_part_span "$disk" "$rp")" || { install_log ERR "dualboot: cannot read $rp on $disk"; return "$INSTALL_EX_PARTITION"; }
+			[[ -z "$lo" || "${rspan%% *}" -lt "$lo" ]] && lo="${rspan%% *}"
+			(( ${rspan##* } > hi )) && hi="${rspan##* }"
+		done
+		# Check the whole layout before the first removal.
+		local nums="" pros
+		for rp in "${rparts[@]}"; do nums+="${nums:+,}$(grep -oE '[0-9]+$' <<<"$rp")"; done
+		pros="$(LC_ALL=C parted -sm "$disk" unit MiB print free 2>/dev/null | _install_replace_region "$nums")" \
+			|| { install_log ERR "dualboot: $replace are not adjacent - refusing to replace them"; return "$INSTALL_EX_USAGE"; }
+		install_dualboot_fits "$crypt" $(( ${pros##* } - ${pros%% *} )) \
+			|| { install_log ERR "dualboot: ${pros// /-}MiB is too small for /boot and the root"; return "$INSTALL_EX_NOSPACE"; }
+		for rp in "${rparts[@]}"; do
+			install_remove_partition "$disk" "$rp" >/dev/null || return "$INSTALL_EX_PARTITION"
+		done
+		region="$(install_free_region_over "$disk" "$lo")" || { install_log ERR "dualboot: no free region where $replace was"; return "$INSTALL_EX_PARTITION"; }
+		(( ${region##* } >= hi - 1 )) || { install_log ERR "dualboot: $replace are not adjacent; the free region ends at ${region##* }MiB"; return "$INSTALL_EX_PARTITION"; }
+		install_log INFO "dualboot: removed $replace, Armbian goes to ${region// /-}MiB"
+	else
+		need_mib=$(( (want + 1048575) / 1048576 ))
+		install_dualboot_fits "$crypt" "$need_mib" \
+			|| { install_log ERR "dualboot: ${need_mib}MiB is too small for /boot and the root"; return "$INSTALL_EX_NOSPACE"; }
+		if install_dualboot_needs_shrink "$disk" "$want"; then
+			command -v ntfsresize >/dev/null 2>&1 || { install_log ERR "dualboot: ntfsresize missing - install the ntfs-3g package"; return "$INSTALL_EX_TOOL"; }
+			# Refuse - before any change - if Windows can't be shrunk (BitLocker /
+			# unclean NTFS). The TUI/CLI already tell the user.
+			local blocker; blocker="$(install_dualboot_blocker "$disk")" \
+				|| { install_log ERR "dualboot: cannot shrink Windows on $disk"$'\n'"$blocker"; return "$INSTALL_EX_PARTITION"; }
+			# Free space right after Windows joins the space from the shrink.
+			local wsize wmin span tail_mib=0 after plan new_win
+			wsize="$(blockdev --getsize64 "$win")"
+			wmin="$(install_windows_min_bytes "$win")"
+			span="$(install_part_span "$disk" "$win")" || { install_log ERR "dualboot: cannot read $win on $disk"; return "$INSTALL_EX_PARTITION"; }
+			after="$(install_free_region_at "$disk" "${span##* }")" && tail_mib=$(( ${after##* } - ${after%% *} ))
+			# install_shrink_windows keeps 16 MiB slack and rounds up 1 MiB; the
+			# region rounds to whole MiB. Free 18 MiB more to hold <want>.
+			plan="$(install_dualboot_plan "$wsize" "$wmin" $(( tail_mib * 1048576 )) $(( want + 18 * 1048576 )))" || return "$INSTALL_EX_NOSPACE"
+			new_win="$(sed -n 's/^shrink_to=//p' <<<"$plan")"
+			if (( new_win < wsize )); then
+				install_shrink_windows "$disk" "$win" "$new_win" || return "$INSTALL_EX_PARTITION"
+			fi
+			span="$(install_part_span "$disk" "$win")" || { install_log ERR "dualboot: cannot read $win on $disk"; return "$INSTALL_EX_PARTITION"; }
+			region="$(install_free_region_at "$disk" "${span##* }")" || { install_log ERR "dualboot: no free space after $win"; return "$INSTALL_EX_PARTITION"; }
+		else
+			# The first free region that holds the request; Windows stays as it is.
+			region="$(install_free_regions "$disk" | awk -v n="$need_mib" '$3 >= n { print $1, $2; exit }')"
+			install_log INFO "dualboot: free region ${region// /-}MiB holds ${need_mib}MiB, Windows is not shrunk"
+		fi
+		# Use the requested size, not the whole region.
+		local rstart="${region%% *}" rend="${region##* }"
+		(( rend - rstart > need_mib )) && region="$rstart $(( rstart + need_mib ))"
 	fi
 
-	# 4) create + format the Armbian partition in the freed tail.
-	local root_dev
-	root_dev="$(install_create_free_partition "$disk" "$fs")" || return "$INSTALL_EX_PARTITION"
+	# 3) create + format the Armbian partitions.
+	local parts boot_dev="" root_dev
+	parts="$(install_create_dualboot_parts "$disk" "${region%% *}" "${region##* }" "$fs" "$crypt")" || return
+	boot_dev="$(awk '$1 == "boot" { print $2 }' <<<"$parts")"
+	root_dev="$(awk '$1 == "root" { print $2 }' <<<"$parts")"
 	[[ -b "$root_dev" ]] || { install_log ERR "dualboot: new partition '$root_dev' missing"; return "$INSTALL_EX_PARTITION"; }
-	install_make_filesystems "root $root_dev $fs" || return "$INSTALL_EX_FORMAT"
+	local mkfs_map="root $root_dev $fs" luks_dev="" keyfile=""
+	if [[ "$crypt" == 1 ]]; then
+		luks_dev="$root_dev"
+		keyfile="$(mktemp)" || return "$INSTALL_EX_FORMAT"
+		install_crypt_format "$luks_dev" "$keyfile" || { rm -f "$keyfile"; return "$INSTALL_EX_FORMAT"; }
+		root_dev="/dev/mapper/$INSTALL_CRYPT_OPEN"
+		mkfs_map="boot $boot_dev ext4"$'\n'"root $root_dev $fs"
+	fi
+	install_make_filesystems "$mkfs_map" || { install_crypt_close; rm -f "$keyfile"; return "$INSTALL_EX_FORMAT"; }
 
-	# 5) install into it, reusing the existing ESP for GRUB.
+	# 4) install into it, reusing the existing ESP for GRUB.
 	local mp rc=0
-	mp="$(mktemp -d /mnt/armbian-install.XXXXXX)" || return "$INSTALL_EX_TRANSFER"
-	mount "$root_dev" "$mp" || { install_log ERR "dualboot: mount root failed"; rmdir "$mp"; return "$INSTALL_EX_TRANSFER"; }
-	mkdir -p "$mp/boot/efi"
+	mp="$(mktemp -d /mnt/armbian-install.XXXXXX)" || { install_crypt_close; rm -f "$keyfile"; return "$INSTALL_EX_TRANSFER"; }
+	mount "$root_dev" "$mp" || { install_log ERR "dualboot: mount root failed"; rmdir "$mp"; install_crypt_close; rm -f "$keyfile"; return "$INSTALL_EX_TRANSFER"; }
 	while :; do
 		install_transfer_rootfs "$mp" "$exclude" 1 / 0 90 || { rc=$INSTALL_EX_TRANSFER; break; }
 		echo 92
+		if [[ -n "$boot_dev" ]]; then
+			mkdir -p "$mp/boot"
+			mount "$boot_dev" "$mp/boot" || { install_log ERR "dualboot: mount boot partition $boot_dev failed"; rc=$INSTALL_EX_BOOTCFG; break; }
+		fi
 		install_populate_boot "$mp" || { rc=$INSTALL_EX_BOOTCFG; break; }
-		local root_uuid esp_uuid
+		local root_uuid boot_uuid="" esp_uuid
 		root_uuid="$(install_uuid "$root_dev")"
+		[[ -n "$boot_dev" ]] && boot_uuid="$(install_uuid "$boot_dev")"
 		esp_uuid="$(install_uuid "$esp")"
-		install_gen_fstab "$root_uuid" "$fs" "" ext4 "$esp_uuid" >"$mp/etc/fstab" || { rc=$INSTALL_EX_BOOTCFG; break; }
+		install_gen_fstab "$root_uuid" "$fs" "$boot_uuid" ext4 "$esp_uuid" >"$mp/etc/fstab" || { rc=$INSTALL_EX_BOOTCFG; break; }
+		install_crypt_configure_target "$mp" "$luks_dev" "$keyfile" || { rc=$INSTALL_EX_BOOTCFG; break; }
+		local initrd_force=0
+		{ [[ "$crypt" == 1 ]] || [[ -n "$(install_source_crypt_names)" ]]; } && initrd_force=1
 		# Fatal on failure - see install_run_scenario's identical guard.
-		install_update_initramfs "$mp" "$fs" || { rc=$INSTALL_EX_BOOTCFG; break; }
+		install_update_initramfs "$mp" "$fs" "$initrd_force" || { rc=$INSTALL_EX_BOOTCFG; break; }
 		echo 95
+		mkdir -p "$mp/boot/efi"
 		mount "$esp" "$mp/boot/efi" || { install_log ERR "dualboot: mount ESP failed"; rc=$INSTALL_EX_BOOTLOADER; break; }
 		install_grub_install "$mp" dualboot || { rc=$INSTALL_EX_BOOTLOADER; break; }
 		echo 99
@@ -1828,13 +2515,234 @@ install_run_dualboot() {
 
 	sync
 	mountpoint -q "$mp/boot/efi" && umount "$mp/boot/efi" 2>/dev/null
+	mountpoint -q "$mp/boot" && umount "$mp/boot" 2>/dev/null
 	umount "$mp" 2>/dev/null
 	rmdir "$mp" 2>/dev/null
+	install_crypt_close
+	[[ -n "$keyfile" ]] && { shred -u "$keyfile" 2>/dev/null || rm -f "$keyfile"; }
 	[[ "$rc" == 0 ]] && install_log INFO "dualboot: Armbian installed alongside Windows on $disk"
 	return "$rc"
 }
 
 # ---- entrypoint dispatch (for `armbian-config module_install_engine ...`) ----
+
+# ---- clone: raw copy of the boot media ---------------------------------------
+#
+# Copy the running system's whole disk (bootloader area, partition table and all
+# partitions) to a target disk, up to the end of the last partition. The first-run
+# wizard offers it before the root filesystem grows, so the copy stays small.
+# The source filesystems are frozen during the copy, so the copy is consistent.
+
+install_clone_span() {
+	# install_clone_span <sfdisk_json> [sector_size]
+	# Print "<bytes> <label> <sector_size>": the bytes up to the end of the last
+	# partition, the table type (gpt or dos) and the logical sector size. sfdisk
+	# before util-linux 2.39 prints no sectorsize: pass it from sysfs.
+	local json="$1" sec="${2:-}"
+	local out
+	out="$(jq -r --arg sec "$sec" '
+		.partitiontable as $t
+		| ($t.partitions // []) as $p
+		| if ($p | length) == 0 then empty else
+			(if $sec != "" then ($sec | tonumber) else ($t.sectorsize // 512) end) as $s
+			| "\(([$p[] | .start + .size] | max) * $s) \($t.label) \($s)"
+		end' <<<"$json" 2>/dev/null)"
+	[[ -n "$out" ]] || { install_log ERR "clone: no partitions in the source table"; return "$INSTALL_EX_NODEV"; }
+	echo "$out"
+}
+
+install_clone_gpt_tail() {
+	# install_clone_gpt_tail <disk> <sector_size>
+	# The bytes the backup GPT needs at the end of a disk: the entry array of the
+	# primary header (entries x entry size, whole sectors) and one header sector.
+	local disk="$1" sec="$2" sig n size
+	sig="$(dd if="$disk" bs="$sec" skip=1 count=1 2>/dev/null | head -c 8)"
+	[[ "$sig" == "EFI PART" ]] || { install_log ERR "clone: no GPT header on $disk"; return "$INSTALL_EX_NODEV"; }
+	read -r n size <<<"$(od -An -tu4 -j "$((sec + 80))" -N8 "$disk" 2>/dev/null)"
+	if ! [[ "$n" =~ ^[0-9]+$ && "$size" =~ ^[0-9]+$ ]] || ((n == 0 || size < 128)); then
+		install_log ERR "clone: bad GPT entry array on $disk"; return "$INSTALL_EX_NODEV"
+	fi
+	echo "$((((n * size + sec - 1) / sec + 1) * sec))"
+}
+
+install_clone_check() {
+	# install_clone_check <span_bytes> <source_sector> <target_bytes> <target_sector> [tail_bytes]
+	# The target must hold the span, with the same logical sector size: a partition
+	# table counts in sectors, so a copy to a 4Kn disk from a 512-byte disk breaks it.
+	# tail_bytes: room after the span, for GPT the backup table (install_clone_gpt_tail).
+	local span="$1" ssec="$2" tbytes="$3" tsec="$4" need=$(($1 + ${5:-0}))
+	if [[ "$ssec" != "$tsec" ]]; then
+		install_log ERR "clone: sector size differs (source $ssec, target $tsec bytes)"
+		return "$INSTALL_EX_USAGE"
+	fi
+	if ((tbytes < need)); then
+		install_log ERR "clone: target too small ($tbytes bytes, need $need)"
+		return "$INSTALL_EX_NOSPACE"
+	fi
+}
+
+install_clone_mounts() {
+	# install_clone_mounts <disk> [lsblk_raw]
+	# The mount points to freeze: one per mounted filesystem on <disk> (also through
+	# LUKS), deepest first. lsblk MOUNTPOINT shows one mount per device, so a btrfs
+	# with several subvolume mounts is frozen once. Swap is not frozen.
+	# Fails when lsblk fails: an unknown mount must not stay writable during the copy.
+	local disk="$1" raw="${2:-}"
+	[[ -n "$raw" ]] || raw="$(lsblk -nr -o MOUNTPOINT "$disk" 2>/dev/null)" || return "$INSTALL_EX_USAGE"
+	# lsblk -r escapes a space as \x20.
+	# No mounts: grep finds no line. That is a success, also with pipefail.
+	# A mount can show twice, for example an LV over two partitions: freeze it once.
+	{ grep -v -e '^$' -e '^\[SWAP\]$' <<<"$raw" || true; } | sed 's/\\x20/ /g' | awk '!seen[$0]++ { print length($0) "\t" $0 }' | sort -rn | cut -f2-
+}
+
+install_clone_copy() {
+	# install_clone_copy <source_disk> <target_disk> <bytes> [progress_fd] [lo] [hi]
+	# dd the first <bytes> of the source to the target, with integer percentages
+	# (lo..hi) to progress_fd for a gauge.
+	local src="$1" dst="$2" bytes="$3" pfd="${4:-1}" lo="${5:-0}" hi="${6:-100}"
+	# No temp file: the source is frozen, and a file in /tmp could block.
+	# The page cache of the whole disk can hold old blocks: the filesystems write
+	# through their partition devices, which have their own cache. Drop it first.
+	# The source is frozen: no new old blocks come during the copy.
+	local rc
+	blockdev --flushbufs "$src" 2>/dev/null || true
+	{
+		# editorconfig-checker-disable
+		dd if="$src" of="$dst" bs=4M count="$bytes" iflag=count_bytes,fullblock oflag=direct conv=fsync status=progress 2>&1 >/dev/null \
+			| stdbuf -oL tr '\r' '\n' \
+			| stdbuf -oL awk -v total="$bytes" -v lo="$lo" -v hi="$hi" '
+				/^[0-9]+ bytes/ { p = lo + int((hi-lo) * $1 / total); if (p > hi) p = hi;
+				                  if (p != last) { print p; fflush(); last = p }; next }
+				NF { print >> logfile }' logfile="$INSTALL_LOG" >&"$pfd"
+		# editorconfig-checker-enable
+		rc="${PIPESTATUS[0]}"
+	}
+	[[ "$rc" == 0 ]] || { install_log ERR "clone: dd exit $rc"; return "$INSTALL_EX_TRANSFER"; }
+}
+
+install_clone_verify() {
+	# install_clone_verify <source_disk> <target_disk> <bytes>
+	# Read both back and compare. A page cache of the whole disk can answer from
+	# memory with old blocks: drop both first.
+	local src="$1" dst="$2" bytes="$3"
+	blockdev --flushbufs "$src" "$dst" 2>/dev/null || true
+	cmp -n "$bytes" "$src" "$dst" >>"$INSTALL_LOG" 2>&1 \
+		|| { install_log ERR "clone: the target differs from the source"; return "$INSTALL_EX_VERIFY"; }
+}
+
+install_clone_fix_table() {
+	# install_clone_fix_table <target_disk> <label>
+	# A GPT has a backup header at the end of the disk. The copy ends at the last
+	# partition: write the backup header to the end of the target.
+	local dst="$1" label="$2"
+	if [[ "$label" == gpt ]]; then
+		sfdisk --relocate gpt-bak-std "$dst" >>"$INSTALL_LOG" 2>&1 \
+			|| { install_log ERR "clone: cannot write the backup GPT on $dst"; return "$INSTALL_EX_PARTITION"; }
+	fi
+	blockdev --rereadpt "$dst" >>"$INSTALL_LOG" 2>&1 || partprobe "$dst" >>"$INSTALL_LOG" 2>&1 || true
+}
+
+install_run_clone() {
+	# install_run_clone <source_disk> <target_disk> [verify] [progress_fd]
+	# Copy the source disk to the target: checks, freeze, copy, optional compare,
+	# thaw, backup GPT. Both disks then have the same filesystem and partition IDs:
+	# the caller tells the user to remove the source before the next boot.
+	local src="$1" dst="$2" verify="${3:-0}" pfd="${4:-1}"
+	[[ -b "$src" ]] || { install_log ERR "clone: source '$src' is not a block device"; return "$INSTALL_EX_NODEV"; }
+	[[ -b "$dst" ]] || { install_log ERR "clone: target '$dst' is not a block device"; return "$INSTALL_EX_NODEV"; }
+	[[ "$(readlink -f "$src")" != "$(readlink -f "$dst")" ]] || { install_log ERR "clone: target is the source disk"; return "$INSTALL_EX_USAGE"; }
+	[[ "$dst" != /dev/mtdblock* ]] || { install_log ERR "clone: '$dst' is SPI/MTD flash, not a valid target"; return "$INSTALL_EX_NODEV"; }
+	! install_ufs_reserved_lu "$(readlink -f "$dst")" || { install_log ERR "clone: '$dst' is a UFS boot or vendor LU, not a valid target"; return "$INSTALL_EX_NODEV"; }
+	! install_disk_in_use "$dst" || { install_log ERR "clone: '$dst' is in use (mounted, swap, or lsblk failed) - refusing to modify it"; return "$INSTALL_EX_USAGE"; }
+
+	local ssec tsec span label tbytes
+	ssec="$(blockdev --getss "$src")"; tsec="$(blockdev --getss "$dst")"
+	read -r span label _ <<<"$(install_clone_span "$(sfdisk --json "$src" 2>/dev/null)" "$ssec")" || return "$INSTALL_EX_NODEV"
+	[[ -n "$span" ]] || return "$INSTALL_EX_NODEV"
+	tbytes="$(blockdev --getsize64 "$dst")"
+	local tail=0
+	if [[ "$label" == gpt ]]; then tail="$(install_clone_gpt_tail "$src" "$ssec")" || return; fi
+	install_clone_check "$span" "$ssec" "$tbytes" "$tsec" "$tail" || return
+
+	# Writes to a frozen filesystem block until the thaw: also the log. Log to /run
+	# while frozen, append the lines to the real log after the thaw.
+	local real_log="$INSTALL_LOG" mounts=() list rc=0 stuck
+	list="$(install_clone_mounts "$src")" \
+		|| { install_log ERR "clone: cannot list the mounts of $src"; return "$INSTALL_EX_USAGE"; }
+	[[ -z "$list" ]] || mapfile -t mounts <<<"$list"
+	INSTALL_LOG="$(mktemp -p /run armbian-install-clone.XXXXXX)" || INSTALL_LOG=/dev/null
+	# A failed thaw exits the subshell with 79. It also writes the mounts it
+	# cannot restore here, for the message: the exit status does not need the file.
+	local thaw_failed=79
+	stuck="$(mktemp -p /run armbian-install-clone-stuck.XXXXXX)" || stuck=/dev/null
+	# A subshell with its own trap: an error or a signal never leaves a filesystem
+	# frozen, and the caller's traps stay as they are.
+	(
+		# "f:<mount>" is frozen, "r:<mount>" is remounted read-only.
+		# A mount is recorded before it changes: a signal during the change
+		# still leaves a record for the thaw.
+		frozen=()
+		# shellcheck disable=SC2329 # called by the trap
+		thaw() {
+			local i e out left=()
+			for ((i = ${#frozen[@]} - 1; i >= 0; i--)); do
+				e="${frozen[$i]}"
+				if [[ "$e" == f:* ]]; then
+					# "Invalid argument": not frozen, the freeze did not happen.
+					out="$(LC_ALL=C fsfreeze -u "${e#f:}" 2>&1)" || [[ "$out" == *"Invalid argument"* ]] \
+						|| { left=("$e" "${left[@]}"); install_log ERR "clone: cannot thaw ${e#f:}: $out"; }
+				else
+					mount -o remount,rw "${e#r:}" 2>>"$INSTALL_LOG" \
+						|| { left=("$e" "${left[@]}"); install_log ERR "clone: cannot remount ${e#r:} read-write"; }
+				fi
+			done
+			frozen=("${left[@]}")
+			((${#frozen[@]} == 0)) && return 0
+			printf '%s\n' "${frozen[@]#?:}" >"$stuck" 2>/dev/null || true
+			return 1
+		}
+		trap 'thaw || exit "$thaw_failed"' EXIT
+		trap 'exit 130' INT TERM HUP
+		sync
+		for m in "${mounts[@]}"; do
+			# The filesystem (not only this mount) is read-only: no writes during the
+			# copy, and it stays read-only. A read-only bind of a writable one is frozen.
+			[[ ",$(findmnt -no FS-OPTIONS --mountpoint "$m" 2>/dev/null)," == *,ro,* ]] && continue
+			frozen+=("f:$m")
+			fsfreeze -f "$m" 2>>"$INSTALL_LOG" && continue
+			# vfat (the EFI partition, /boot/firmware) cannot freeze: read-only during the copy.
+			frozen[-1]="r:$m"
+			mount -o remount,ro "$m" 2>>"$INSTALL_LOG" && continue
+			unset 'frozen[-1]'
+			install_log ERR "clone: cannot freeze or remount $m read-only"; exit "$INSTALL_EX_TRANSFER"
+		done
+		if [[ "$verify" == 1 ]]; then
+			install_clone_copy "$src" "$dst" "$span" "$pfd" 0 60 || exit
+			echo 61 >&"$pfd"
+			install_clone_verify "$src" "$dst" "$span" || exit
+			echo 90 >&"$pfd"
+		else
+			install_clone_copy "$src" "$dst" "$span" "$pfd" 0 90 || exit
+		fi
+	) || rc=$?
+	# A filesystem still frozen: a write to the real log can block. Keep the log in /run.
+	if [[ "$rc" == "$thaw_failed" || -s "$stuck" ]]; then
+		local names=""
+		[[ -s "$stuck" ]] && names="$(tr '\n' ' ' <"$stuck")"
+		echo "clone: still frozen or read-only: ${names:-a source filesystem}. Log: $INSTALL_LOG" >&2
+		INSTALL_LOG="$real_log"
+		return "$INSTALL_EX_TRANSFER"
+	fi
+	[[ "$stuck" == /dev/null ]] || rm -f "$stuck"
+	if [[ "$INSTALL_LOG" == /run/* ]]; then
+		cat "$INSTALL_LOG" >>"$real_log" 2>/dev/null; rm -f "$INSTALL_LOG"
+	fi
+	INSTALL_LOG="$real_log"
+	[[ "$rc" == 0 ]] || return "$rc"
+	install_clone_fix_table "$dst" "$label" || return
+	echo 100 >&"$pfd"
+	install_log INFO "clone: copied $span bytes from $src to $dst"
+}
 
 module_install_engine() {
 	local commands

@@ -9,8 +9,10 @@ setup() {
 	INSTALL_LOG=/dev/null
 	write_uboot_platform() { :; }
 	partitioner_mtd_list() { :; }
+	install_ufs_boot_lun() { :; }
 	partitioner_emmc_device() { echo /dev/mmcblk0; }
 	install_disk_in_use() { return 1; }
+	pkg_update() { :; }
 	unset BOOTLOADER_BOOTS_FROM
 }
 
@@ -19,6 +21,72 @@ setup() {
 	[ "$status" -eq 0 ]
 	[[ " $output " == *" sd split-emmc "* ]]
 	[[ " $output " != *" standalone "* ]]
+}
+
+@test "menu: the install entry lists the kinds of disks found" {
+	partitioner_emmc_device() { echo /dev/mmcblk0; }
+	run partitioner_target_kinds "$(printf 'sda\tufs\t1\t4096\t-\tfalse\t-\nmmcblk1\tmmc\t1\t512\tmmc\tfalse\t-\nmmcblk0\tmmc\t1\t512\tmmc\tfalse\t-\nsdb\tusb\t1\t512\tusb\tfalse\t-\nsdc\tusb\t1\t512\tusb\tfalse\t-')"
+	[ "$output" = "UFS / SD / eMMC / USB" ]
+}
+
+@test "label: a UFS disk is named UFS next to its model" {
+	run partitioner_disk_label sda ufs 255894487040 - BWU3AKC46C256G
+	[[ "$output" == *"UFS BWU3AKC46C256G" ]]
+	run partitioner_disk_label sda ufs 255894487040 - -
+	[[ "$output" == *" ufs" ]]
+	run partitioner_disk_label sde usb 32010928128 usb "STORE N GO"
+	[[ "$output" == *"  STORE N GO" ]]
+}
+
+@test "modes: ufs needs the board UFS writer and a boot LU" {
+	run partitioner_modes_for ufs sda
+	[[ " $output " != *" ufs "* ]]
+	write_uboot_platform_ufs() { :; }
+	run partitioner_modes_for ufs sda
+	[[ " $output " != *" ufs "* ]]
+	install_ufs_boot_lun() { echo /dev/sdb; }
+	run partitioner_modes_for ufs sda
+	[[ " $output " == *" ufs "* ]]
+	[[ " $output " != *" sd "* ]]
+}
+
+@test "modes: UFS offers its own boot LU first, SPI/MTD second" {
+	write_uboot_platform_ufs() { :; }
+	write_uboot_platform_mtd() { :; }
+	install_ufs_boot_lun() { echo /dev/sdb; }
+	partitioner_mtd_list() { echo mtdblock0; }
+	run partitioner_modes_for ufs sda
+	[[ " $output " == *" ufs mtd "* ]]
+}
+
+@test "bootloader ufs: writes idblock to the boot LU and u-boot to the general LU" {
+	write_uboot_platform_ufs() { :; }
+	install_ufs_boot_lun() { echo /dev/sdb; }
+	install_ufs_luns() { printf 'sda general\nsdb boot-a\n'; }
+	install_ufs_uboot_room() { return 0; }
+	install_write_bootloader() { echo "write $1 $2 $6"; }
+	run partitioner_cli_flash --target ufs --yes
+	[ "$status" -eq 0 ]
+	[[ "$output" == *"write ufs /dev/sda /dev/sdb"* ]]
+}
+
+@test "bootloader ufs: refuses a UFS install made before the 16MiB reserve" {
+	write_uboot_platform_ufs() { :; }
+	install_ufs_boot_lun() { echo /dev/sdb; }
+	install_ufs_luns() { printf 'sda general\nsdb boot-a\n'; }
+	install_ufs_uboot_room() { return 1; }
+	install_write_bootloader() { echo "wrote"; }
+	run partitioner_cli_flash --target ufs --yes
+	[ "$status" -eq "$INSTALL_EX_USAGE" ]
+	[[ "$output" != *"wrote"* ]]
+	[[ "$output" == *"16MiB"* ]]
+}
+
+@test "bootloader ufs: no UFS writer means no ufs target" {
+	install_write_bootloader() { echo "wrote"; }
+	run partitioner_cli_flash --target ufs --yes
+	[ "$status" -eq "$INSTALL_EX_BOOTLOADER" ]
+	[[ "$output" != *"wrote"* ]]
 }
 
 @test "modes: standalone is offered first for a role the bootloader boots from" {
@@ -347,10 +415,242 @@ setup() {
 	[ -e "$BATS_TEST_TMPDIR/modes" ]
 }
 
-@test "root disk: the findmnt fallback strips a btrfs subvolume suffix" {
+@test "root disk: findmnt gives the root without a btrfs subvolume suffix" {
 	blkid() { :; }
+	partitioner_is_block() { [[ "$1" == /dev/mmcblk0p1 ]]; }
 	findmnt() { case "$*" in *live*) ;; *--nofsroot*) echo /dev/mmcblk0p1 ;; *) echo "/dev/mmcblk0p1[/@]" ;; esac; }
-	lsblk() { [[ "${*: -1}" == /dev/mmcblk0p1 ]] && echo mmcblk0; }
+	lsblk() { [[ "${*: -1}" == /dev/mmcblk0p1 ]] && printf 'mmcblk0p1 part\nmmcblk0 disk\n'; }
 	run partitioner_root_disk
 	[ "$output" = "mmcblk0" ]
+}
+
+@test "root disk: a LUKS root gives the disk, not the partition under the mapping" {
+	findmnt() { echo /dev/root; }
+	partitioner_is_block() { return 1; }
+	blkid() { echo '/dev/mapper/armbian-root: UUID="1111-2222" TYPE="ext4"'; }
+	sed() { [[ "$*" == *root=* ]] && echo "UUID=1111-2222" || command sed "$@"; }
+	lsblk() { [[ "${*: -1}" == /dev/mapper/armbian-root ]] && printf 'armbian-root crypt\nvda3 part\nvda disk\n'; }
+	run partitioner_root_disk
+	[ "$output" = "vda" ]
+}
+
+@test "root disks: an LV over two disks lists both, once each" {
+	findmnt() { echo ext4; }
+	partitioner_root_part() { echo /dev/mapper/vg-root; }
+	lsblk() { printf 'vg-root lvm\nsda2 part\nsda disk\nvg-root lvm\nsdb1 part\nsdb disk\nsda3 part\nsda disk\n'; }
+	run partitioner_root_disks
+	[ "$output" = $'sda\nsdb' ]
+}
+
+@test "root disks: a failed lookup fails, also with no disk in the output" {
+	findmnt() { echo ext4; }
+	partitioner_root_part() { echo /dev/mapper/vg-root; }
+	lsblk() { return 1; }
+	run partitioner_root_disks
+	[ "$status" -ne 0 ]
+	lsblk() { printf 'vg-root lvm\n'; }
+	run partitioner_root_disks
+	[ "$status" -ne 0 ]
+	partitioner_root_part() { :; }
+	run partitioner_root_disks
+	[ "$status" -ne 0 ]
+}
+
+@test "root part: the mounted root wins over an older clone with the same UUID" {
+	blkid() { printf '/dev/sdb2: UUID="5555-6666" TYPE="ext4"\n/dev/mmcblk0p2: UUID="5555-6666" TYPE="ext4"\n'; }
+	sed() { [[ "$*" == *root=* ]] && echo "UUID=5555-6666" || command sed "$@"; }
+	findmnt() { echo /dev/mmcblk0p2; }
+	partitioner_is_block() { [[ "$1" == /dev/mmcblk0p2 ]]; }
+	run partitioner_root_part
+	[ "$output" = /dev/mmcblk0p2 ]
+}
+
+@test "root disks: a btrfs root on two disks lists both" {
+	partitioner_root_part() { echo /dev/sda2; }
+	findmnt() { echo "btrfs 7777-8888"; }
+	partitioner_btrfs_members() { [[ "$1" == 7777-8888 ]] && printf '/dev/sda2\n/dev/sdb1\n'; }
+	lsblk() { local d; for d in "${@: -2}"; do printf '%s part\n%s disk\n' "${d#/dev/}" "$(sed 's/[0-9]*$//' <<<"${d#/dev/}")"; done; }
+	run partitioner_root_disks
+	[ "$output" = $'sda\nsdb' ]
+	run partitioner_clone_disk
+	[ "$status" -eq 2 ]
+}
+
+@test "root disks: an unknown filesystem or btrfs member list fails" {
+	partitioner_root_part() { echo /dev/sda2; }
+	lsblk() { printf 'sda2 part\nsda disk\n'; }
+	findmnt() { :; }
+	run partitioner_root_disks
+	[ "$status" -ne 0 ]
+	findmnt() { echo btrfs; }
+	run partitioner_root_disks
+	[ "$status" -ne 0 ]
+	findmnt() { echo "btrfs 7777-8888"; }
+	partitioner_btrfs_members() { return 1; }
+	run partitioner_root_disks
+	[ "$status" -ne 0 ]
+}
+
+@test "clone-size: a failed disk lookup is refused" {
+	partitioner_root_disk() { echo sda; }
+	partitioner_root_disks() { return 1; }
+	run partitioner_api clone-size
+	[ "$status" -eq "$INSTALL_EX_NODEV" ]
+}
+
+@test "clone-size: a system on two disks is refused" {
+	partitioner_root_disk() { echo sda; }
+	partitioner_root_disks() { printf 'sda\nsdb\n'; }
+	run partitioner_api clone-size
+	[ "$status" -eq "$INSTALL_EX_USAGE" ]
+}
+
+@test "root disk: LVM on LUKS gives the disk" {
+	findmnt() { echo /dev/root; }
+	partitioner_is_block() { return 1; }
+	blkid() { echo '/dev/mapper/vg-root: UUID="3333-4444" TYPE="ext4"'; }
+	sed() { [[ "$*" == *root=* ]] && echo "UUID=3333-4444" || command sed "$@"; }
+	lsblk() { [[ "${*: -1}" == /dev/mapper/vg-root ]] && printf 'vg-root lvm\ncryptlvm crypt\nnvme0n1p3 part\nnvme0n1 disk\n'; }
+	run partitioner_root_disk
+	[ "$output" = "nvme0n1" ]
+}
+
+@test "fs packages: btrfs installs btrfs-progs and armbian-snapshots together, without a question" {
+	command() { [[ "$1 $2" == "-v mkfs.btrfs" ]] && [[ -e "$BATS_TEST_TMPDIR/pkg" ]] && return 0; [[ "$2" == mkfs.* ]] && return 1; builtin command "$@"; }
+	dpkg() { [[ -e "$BATS_TEST_TMPDIR/pkg" ]] && echo "Status: install ok installed"; }
+	dialog_yesno() { echo asked >"$BATS_TEST_TMPDIR/asked"; return 1; }
+	dialog_infobox() { :; }
+	# The output of pkg_install goes to the log: leave a file.
+	pkg_install() { echo "$*" >"$BATS_TEST_TMPDIR/pkg"; }
+	run partitioner_ensure_fs_tool btrfs 1
+	[ "$status" -eq 0 ]
+	grep -qx "btrfs-progs armbian-snapshots" "$BATS_TEST_TMPDIR/pkg"
+	[ ! -e "$BATS_TEST_TMPDIR/asked" ]
+}
+
+@test "fs packages: btrfs installs only armbian-snapshots when mkfs.btrfs is there" {
+	command() { [[ "$1 $2" == "-v mkfs.btrfs" ]] && return 0; builtin command "$@"; }
+	dpkg() { [[ -e "$BATS_TEST_TMPDIR/pkg" ]] && echo "Status: install ok installed"; }
+	pkg_install() { echo "$*" >"$BATS_TEST_TMPDIR/pkg"; }
+	run partitioner_ensure_fs_tool btrfs 0
+	[ "$status" -eq 0 ]
+	grep -qx armbian-snapshots "$BATS_TEST_TMPDIR/pkg"
+}
+
+@test "fs packages: btrfs fails when armbian-snapshots does not install" {
+	command() { [[ "$1 $2" == "-v mkfs.btrfs" ]] && return 0; builtin command "$@"; }
+	dpkg() { :; }
+	pkg_install() { return 100; }
+	run partitioner_ensure_fs_tool btrfs 0
+	[ "$status" -ne 0 ]
+}
+
+@test "fs packages: nothing to install when all are there" {
+	command() { [[ "$2" == mkfs.* ]] && return 0; builtin command "$@"; }
+	dpkg() { echo "Status: install ok installed"; }
+	pkg_install() { echo "$*" >"$BATS_TEST_TMPDIR/pkg"; }
+	run partitioner_ensure_fs_tool btrfs 0
+	[ "$status" -eq 0 ]
+	run partitioner_ensure_fs_tool f2fs 0
+	[ "$status" -eq 0 ]
+	[ ! -e "$BATS_TEST_TMPDIR/pkg" ]
+}
+
+@test "fs packages: ext4 installs nothing" {
+	dpkg() { :; }
+	pkg_install() { echo "$*" >"$BATS_TEST_TMPDIR/pkg"; }
+	run partitioner_ensure_fs_tool ext4 0
+	[ ! -e "$BATS_TEST_TMPDIR/pkg" ]
+}
+
+@test "fs packages: a half-configured armbian-snapshots counts as missing" {
+	command() { [[ "$1 $2" == "-v mkfs.btrfs" ]] && return 0; builtin command "$@"; }
+	dpkg() { echo "Status: install ok half-configured"; }
+	pkg_install() { return 0; }
+	run partitioner_ensure_fs_tool btrfs 0
+	[ "$status" -ne 0 ]
+}
+
+@test "fs packages: the package lists are refreshed before the install" {
+	command() { [[ "$1 $2" == "-v mkfs.btrfs" ]] && return 0; builtin command "$@"; }
+	dpkg() { [[ -e "$BATS_TEST_TMPDIR/pkg" ]] && echo "Status: install ok installed"; }
+	pkg_update() { echo update >>"$BATS_TEST_TMPDIR/order"; }
+	pkg_install() { echo install >>"$BATS_TEST_TMPDIR/order"; : >"$BATS_TEST_TMPDIR/pkg"; }
+	run partitioner_ensure_fs_tool btrfs 0
+	[ "$status" -eq 0 ]
+	[ "$(tr '\n' ' ' <"$BATS_TEST_TMPDIR/order")" = "update install " ]
+}
+
+@test "fs packages: a failed refresh does not stop the install" {
+	command() { [[ "$1 $2" == "-v mkfs.btrfs" ]] && return 0; builtin command "$@"; }
+	dpkg() { [[ -e "$BATS_TEST_TMPDIR/pkg" ]] && echo "Status: install ok installed"; }
+	pkg_update() { return 100; }
+	pkg_install() { : >"$BATS_TEST_TMPDIR/pkg"; }
+	run partitioner_ensure_fs_tool btrfs 0
+	[ "$status" -eq 0 ]
+}
+
+@test "fs packages: no refresh when nothing is missing" {
+	command() { [[ "$2" == mkfs.* ]] && return 0; builtin command "$@"; }
+	dpkg() { echo "Status: install ok installed"; }
+	pkg_update() { : >"$BATS_TEST_TMPDIR/updated"; }
+	run partitioner_ensure_fs_tool btrfs 0
+	[ "$status" -eq 0 ]
+	[ ! -e "$BATS_TEST_TMPDIR/updated" ]
+}
+
+# ---- clone: split boot detection ----
+
+_boot_mocks() {
+	# BOOT_MOUNTED / BOOT_FSTAB: "<mountpoint>=<source>" lines. DISKS: "<dev>=<disk>".
+	findmnt() {
+		local mp="${*: -1}" src
+		if [[ " $* " == *" --fstab "* ]]; then src="$(sed -n "s|^$mp=||p" <<<"${BOOT_FSTAB:-}")"
+		else src="$(sed -n "s|^$mp=||p" <<<"${BOOT_MOUNTED:-}")"; fi
+		[[ -n "$src" ]] && echo "$src"
+	}
+	findfs() { [[ "$1" == UUID=boot ]] && echo /dev/mmcblk0p1; }
+	lsblk() {
+		local dev="${*: -1}" d
+		d="$(sed -n "s|^$dev=||p" <<<"${DISKS:-}")"
+		[[ -n "$d" ]] || return 32
+		printf '%s part\n%s disk\n' "${dev#/dev/}" "$d"
+	}
+}
+
+@test "boot elsewhere: /boot on the root disk is one disk" {
+	_boot_mocks
+	BOOT_MOUNTED="/boot=/dev/nvme0n1p1"; DISKS="/dev/nvme0n1p1=nvme0n1"
+	run partitioner_boot_elsewhere nvme0n1
+	[ "$status" -eq 1 ]
+}
+
+@test "boot elsewhere: a mounted boot media on SD is a split install" {
+	_boot_mocks
+	BOOT_MOUNTED="/media/boot-media=/dev/mmcblk0p1"; DISKS="/dev/mmcblk0p1=mmcblk0"
+	run partitioner_boot_elsewhere nvme0n1
+	[ "$status" -eq 0 ]
+	[ "$output" = mmcblk0 ]
+}
+
+@test "boot elsewhere: a nofail boot media only in fstab is a split install" {
+	_boot_mocks
+	BOOT_FSTAB=$'/boot=/media/boot-media/boot\n/media/boot-media=UUID=boot'; DISKS="/dev/mmcblk0p1=mmcblk0"
+	run partitioner_boot_elsewhere nvme0n1
+	[ "$status" -eq 0 ]
+	[ "$output" = mmcblk0 ]
+}
+
+@test "boot elsewhere: an fstab boot media that is absent is a failed lookup" {
+	_boot_mocks
+	BOOT_FSTAB="/media/boot-media=UUID=gone"
+	run partitioner_boot_elsewhere nvme0n1
+	[ "$status" -eq 2 ]
+}
+
+@test "boot elsewhere: a failed lsblk is a failed lookup" {
+	_boot_mocks
+	BOOT_MOUNTED="/boot=/dev/mmcblk0p1"
+	run partitioner_boot_elsewhere nvme0n1
+	[ "$status" -eq 2 ]
 }
