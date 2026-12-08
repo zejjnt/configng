@@ -678,10 +678,17 @@ install_transfer_rootfs() {
 		rsync -ax --delete --info=progress2 --no-inc-recursive --exclude-from="$exclude" "$src" "$dest" \
 			| stdbuf -oL tr '\r' '\n' \
 			| stdbuf -oL sed -u -n 's/.*to-chk=\([0-9]*\)\/\([0-9]*\).*/\1 \2/p' \
-			| stdbuf -oL awk -v lo="$lo" -v hi="$hi" '
-				{ if ($2 > 0) { p = lo + int((hi-lo)*($2-$1)/$2);
-				                if (p > hi) p = hi;
-				                if (p != last) { print p; fflush(); last = p } } }' >&"$pfd"
+			| {
+				# Bash, not awk: mawk (the awk of Debian and Ubuntu) reads its input in
+				# blocks, and the percentages come only at the end of the copy.
+				local r t p last="$lo"
+				while read -r r t; do
+					[[ "$r" =~ ^[0-9]+$ && "$t" =~ ^[0-9]+$ ]] && ((t > 0)) || continue
+					p=$((lo + (hi - lo) * (t - r) / t))
+					if ((p > hi)); then p=$hi; fi
+					if ((p != last)); then echo "$p"; last=$p; fi
+				done
+			} >&"$pfd"
 		# editorconfig-checker-enable
 		echo "${PIPESTATUS[0]}" >"$rc_file"
 	}
@@ -938,12 +945,14 @@ install_mtd_image() {
 	# BOOTLOADER_MTD_IMAGE and BOOTLOADER_MTD_IMAGE_SATA in platform_install.sh.
 	# A SATA image can switch a shared M.2 slot to SATA, so use it only for a
 	# SATA disk. Echo nothing when the board declares no image.
+	# INSTALL_TARGET_TRAN names the transport of the disk to boot when <rootfs_mount> is
+	# not on it (clone: the copy is not mounted).
 	# Fail when the declared image is missing: the writer's own choice can be the wrong image.
 	[[ -n "${BOOTLOADER_MTD_IMAGE:-}" ]] || return 0
 	local image="$2/$BOOTLOADER_MTD_IMAGE"
 	if [[ -n "${BOOTLOADER_MTD_IMAGE_SATA:-}" ]]; then
 		local boot="$1/boot" tran; [[ -d "$boot" ]] || boot="$1"
-		tran="$(_install_rootfs_tran "$boot")"
+		tran="${INSTALL_TARGET_TRAN:-$(_install_rootfs_tran "$boot")}"
 		# install_detect_targets also counts ata as SATA. An unknown transport (NFS,
 		# overlay) is not a SATA disk: keep the default image.
 		case "$tran" in
@@ -956,6 +965,39 @@ install_mtd_image() {
 		return 1
 	fi
 	echo "$image"
+}
+
+# MTD partitions as character devices. Overridable in tests.
+_install_mtd_devs() {
+	awk -F: '/^mtd[0-9]+:/ { print "/dev/" $1 }' /proc/mtd 2>/dev/null
+}
+
+install_mtd_holds() {
+	# install_mtd_holds <uboot_dir> [image]
+	# Return 0 when the SPI flash already holds the u-boot files, each one at the
+	# start of an MTD partition. A clone then skips the SPI write: on some boards the
+	# write also erases the saved u-boot settings (for example the MAC address).
+	# [image]: the one image that install_mtd_image selected. Else the SPI files of
+	# <uboot_dir>. Return 1 when a file differs, or when there is no file to compare.
+	local dir="$1" image="${2:-}" f m size hit
+	local -a files=() devs=()
+	if [[ -n "$image" ]]; then
+		files=("$image")
+	else
+		for f in "$dir"/idbloader-spi.img "$dir"/u-boot.itb "$dir"/rkspi_loader*.img "$dir"/u-boot-rockchip-spi*.bin; do
+			[[ -f "$f" ]] && files+=("$f")
+		done
+	fi
+	mapfile -t devs < <(_install_mtd_devs)
+	((${#files[@]} > 0 && ${#devs[@]} > 0)) || return 1
+	for f in "${files[@]}"; do
+		size="$(stat -c %s "$f" 2>/dev/null)" || return 1
+		hit=0
+		for m in "${devs[@]}"; do
+			cmp -s -n "$size" "$f" "$m" 2>/dev/null && { hit=1; break; }
+		done
+		[[ "$hit" == 1 ]] || return 1
+	done
 }
 
 install_write_bootloader() {
@@ -1020,6 +1062,10 @@ install_grub_install() {
 		grub_cmd="grub-install --target=$arch_target --efi-directory=/boot/efi --bootloader-id=Armbian"
 		if [[ "$mode" == dualboot ]]; then
 			install_enable_os_prober "$rootfs"
+			# Ubuntu's grub-install also writes /EFI/BOOT/BOOTX64.EFI by default.
+			# Here that file belongs to Windows: keep it.
+			chroot "$rootfs" grub-install --help 2>/dev/null | grep -q -- --no-extra-removable \
+				&& grub_cmd+=" --no-extra-removable"
 		else
 			grub_cmd+=" --removable"
 		fi
@@ -1347,14 +1393,19 @@ install_shrink_windows() {
 	# Leave 16MiB slack past the shrunk fs, then round the end UP to a 1 MiB
 	# boundary so the partition created in the freed space starts aligned
 	# (a misaligned start makes parted warn and prompt, and hurts performance).
+	# The parted end is inclusive: end on the byte before the boundary.
 	new_end_b=$(( start_b + new_bytes + 16 * 1024 * 1024 ))
-	new_end_b=$(( (new_end_b + 1048575) / 1048576 * 1048576 ))
+	new_end_b=$(( (new_end_b + 1048575) / 1048576 * 1048576 - 1 ))
 	# parted refuses to shrink a partition non-interactively even with --script;
 	# ---pretend-input-tty answers its Yes/No prompts (data-loss, closest-location).
 	printf 'Yes\nYes\n' | parted ---pretend-input-tty "$disk" unit B resizepart "$pnum" "${new_end_b}B" >>"$INSTALL_LOG" 2>&1 \
 		|| { install_log ERR "shrink: resizepart $pnum to ${new_end_b}B failed"; return "$INSTALL_EX_PARTITION"; }
 	partprobe "$disk" >>"$INSTALL_LOG" 2>&1 || true
 	udevadm settle >>"$INSTALL_LOG" 2>&1 || true
+	# Grow NTFS into the slack. NTFS keeps a backup boot sector at the end of
+	# the volume; Windows and ntfsfix look for it at the end of the partition.
+	ntfsresize -f "$win" <<<'y' >>"$INSTALL_LOG" 2>&1 \
+		|| { install_log ERR "shrink: ntfsresize could not grow $win to its partition"; return "$INSTALL_EX_PARTITION"; }
 }
 
 install_create_free_partition() {
@@ -2606,14 +2657,26 @@ install_clone_copy() {
 	# The source is frozen: no new old blocks come during the copy.
 	local rc
 	blockdev --flushbufs "$src" 2>/dev/null || true
+	# The copy starts now: dd reports its first percentage only after a second.
+	echo "$lo" >&"$pfd"
 	{
 		# editorconfig-checker-disable
 		dd if="$src" of="$dst" bs=4M count="$bytes" iflag=count_bytes,fullblock oflag=direct conv=fsync status=progress 2>&1 >/dev/null \
 			| stdbuf -oL tr '\r' '\n' \
-			| stdbuf -oL awk -v total="$bytes" -v lo="$lo" -v hi="$hi" '
-				/^[0-9]+ bytes/ { p = lo + int((hi-lo) * $1 / total); if (p > hi) p = hi;
-				                  if (p != last) { print p; fflush(); last = p }; next }
-				NF { print >> logfile }' logfile="$INSTALL_LOG" >&"$pfd"
+			| {
+				# Bash, not awk: mawk (the awk of Debian and Ubuntu) reads its input in
+				# blocks, and the percentages come only at the end of the copy.
+				local line p last="$lo"
+				while IFS= read -r line; do
+					if [[ "$line" =~ ^([0-9]+)\ bytes ]]; then
+						p=$((lo + (hi - lo) * BASH_REMATCH[1] / bytes))
+						if ((p > hi)); then p=$hi; fi
+						if ((p != last)); then echo "$p"; last=$p; fi
+					elif [[ -n "${line//[[:space:]]/}" ]]; then
+						echo "$line" >>"$INSTALL_LOG"
+					fi
+				done
+			} >&"$pfd"
 		# editorconfig-checker-enable
 		rc="${PIPESTATUS[0]}"
 	}
@@ -2630,14 +2693,40 @@ install_clone_verify() {
 		|| { install_log ERR "clone: the target differs from the source"; return "$INSTALL_EX_VERIFY"; }
 }
 
+install_gpt_alt_lba() {
+	# install_gpt_alt_lba <disk>
+	# Echo the backup header LBA that the primary GPT header names. Read past the page
+	# cache: the check must see the disk. A file on tmpfs refuses O_DIRECT: read it plain.
+	local ss
+	ss="$(blockdev --getss "$1" 2>/dev/null)" || return 1
+	{ dd if="$1" bs="$ss" skip=1 count=1 iflag=direct 2>/dev/null || dd if="$1" bs="$ss" skip=1 count=1 2>/dev/null; } \
+		| od -An -tu8 -j32 -N8 | tr -d ' '
+}
+
 install_clone_fix_table() {
-	# install_clone_fix_table <target_disk> <label>
-	# A GPT has a backup header at the end of the disk. The copy ends at the last
-	# partition: write the backup header to the end of the target.
-	local dst="$1" label="$2"
+	# install_clone_fix_table <source_disk> <target_disk> <label>
+	# A GPT names the last sector of its disk, and has a backup header there. The
+	# copy has the values of the source. Write the table of the source to the target
+	# again: sfdisk then uses the size of the target. "sfdisk --relocate" is not
+	# enough: on a smaller target sfdisk sees no GPT, only the protective MBR, and
+	# writes nothing. Then read the primary header back: a disk can lose the write.
+	local src="$1" dst="$2" label="$3"
 	if [[ "$label" == gpt ]]; then
-		sfdisk --relocate gpt-bak-std "$dst" >>"$INSTALL_LOG" 2>&1 \
-			|| { install_log ERR "clone: cannot write the backup GPT on $dst"; return "$INSTALL_EX_PARTITION"; }
+		local table last try
+		table="$(sfdisk -d "$src" 2>>"$INSTALL_LOG" | sed '/^last-lba:/d; /^device:/d')"
+		[[ "$table" == *"label: gpt"* ]] || { install_log ERR "clone: cannot read the GPT of $src"; return "$INSTALL_EX_PARTITION"; }
+		last=$(($(blockdev --getsz "$dst") * 512 / $(blockdev --getss "$dst") - 1))
+		for try in 1 2; do
+			sfdisk -q --wipe never --wipe-partitions never --no-reread --no-tell-kernel "$dst" <<<"$table" >>"$INSTALL_LOG" 2>&1 \
+				|| { install_log ERR "clone: cannot write the GPT on $dst"; return "$INSTALL_EX_PARTITION"; }
+			blockdev --flushbufs "$dst" 2>/dev/null || true
+			[[ "$(install_gpt_alt_lba "$dst")" == "$last" ]] && break
+			if [[ "$try" == 2 ]]; then
+				install_log ERR "clone: the GPT on $dst does not end at its last sector after two writes. The disk can be faulty"
+				return "$INSTALL_EX_PARTITION"
+			fi
+			install_log WARN "clone: the GPT on $dst does not end at its last sector, writing it again"
+		done
 	fi
 	blockdev --rereadpt "$dst" >>"$INSTALL_LOG" 2>&1 || partprobe "$dst" >>"$INSTALL_LOG" 2>&1 || true
 }
@@ -2739,7 +2828,7 @@ install_run_clone() {
 	fi
 	INSTALL_LOG="$real_log"
 	[[ "$rc" == 0 ]] || return "$rc"
-	install_clone_fix_table "$dst" "$label" || return
+	install_clone_fix_table "$src" "$dst" "$label" || return
 	echo 100 >&"$pfd"
 	install_log INFO "clone: copied $span bytes from $src to $dst"
 }

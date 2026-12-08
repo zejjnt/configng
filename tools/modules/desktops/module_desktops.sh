@@ -740,15 +740,10 @@ function module_desktops() {
 			for exclude in $DESKTOP_PACKAGES_EXCLUDE; do
 				apt_extra+=("${exclude}-")
 			done
-			# Packages from the Armbian repository only. Skip them when apt has no
-			# candidate: no Armbian source, or the repository does not have them yet.
 			local -a desktop_packages=()
 			local pkg
 			for pkg in ${DESKTOP_PACKAGES}; do
-				if [[ "$pkg" == update-manager || "$pkg" == software-properties-gtk ]] && ! apt-cache show "$pkg" > /dev/null 2>&1; then
-					echo "Warning: ${pkg} is not in the configured repositories; skipping it" >&2
-					continue
-				fi
+				_module_desktops_skip_unavailable "$pkg" && continue
 				desktop_packages+=("$pkg")
 			done
 			if ! pkg_install --allow-downgrades -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" "${apt_extra[@]}" "${desktop_packages[@]}"; then
@@ -840,6 +835,11 @@ function module_desktops() {
 
 			# install branding
 			module_desktop_branding "$de"
+
+			# The greeter's default session. The branding template has xfce.
+			if [[ "$DESKTOP_DM" == lightdm && -f /etc/lightdm/lightdm.conf.d/11-armbian.conf ]]; then
+				sed -i "s/^user-session=.*/user-session=${DESKTOP_SESSION:-$de}/" /etc/lightdm/lightdm.conf.d/11-armbian.conf
+			fi
 
 			# Flip netplan renderer from systemd-networkd to
 			# NetworkManager. On a minimal-image base the baseline
@@ -1250,9 +1250,8 @@ function module_desktops() {
 					rm -f /run/cutefish-dm/autologin
 				;;
 				lightdm)
-					# map DE name to actual xsession file in /usr/share/xsessions/
-					local session="$de"
-					[[ "$session" == "i3-wm" ]] && session="i3"
+					# The session file name: the YAML session, else the DE name.
+					local session="${DESKTOP_SESSION:-$de}"
 					mkdir -p /etc/lightdm/lightdm.conf.d
 					cat > /etc/lightdm/lightdm.conf.d/22-armbian-autologin.conf <<- EOF
 					[Seat:*]
@@ -1520,6 +1519,15 @@ function module_desktops() {
 # user installed manually after the desktop install (and which
 # happens to also be named in the YAML) is never touched.
 #
+_module_desktops_skip_unavailable() {
+	# _module_desktops_skip_unavailable <package>
+	# True for a package from the Armbian repository only that apt has no
+	# candidate for: no Armbian source, or the repository does not have it yet.
+	[[ "$1" == update-manager || "$1" == software-properties-gtk ]] || return 1
+	apt-cache show "$1" > /dev/null 2>&1 && return 1
+	echo "Warning: ${1} is not in the configured repositories; skipping it" >&2
+}
+
 _module_desktops_change_tier() {
 	local direction="$1"
 	local de="$2"
@@ -1594,12 +1602,19 @@ _module_desktops_change_tier() {
 	local to_install=()
 	local to_remove=()
 	if [[ "$direction" == "upgrade" ]]; then
-		# packages in target but not in current
-		while IFS= read -r pkg; do
-			[[ -n "$pkg" ]] && to_install+=("$pkg")
-		done < <(awk 'NR==FNR{a[$0]=1; next} !($0 in a)' \
-			<(printf '%s\n' "${current_arr[@]}") \
-			<(printf '%s\n' "${target_arr[@]}"))
+		# Packages of the target tier that are not installed. Not "target
+		# minus current": both come from today's YAML, so a package added
+		# to the current tier after the install would never come.
+		# Held packages count as installed: db:Status-Status, not the wanted
+		# action. Skip packages that the first install skips too.
+		local installed_set
+		installed_set=" $(dpkg-query -W -f='${db:Status-Status} ${Package}\n' "${target_arr[@]}" 2>/dev/null \
+			| awk '$1 == "installed" {print $2}' | tr '\n' ' ') "
+		for pkg in "${target_arr[@]}"; do
+			[[ "$installed_set" == *" $pkg "* ]] && continue
+			_module_desktops_skip_unavailable "$pkg" && continue
+			to_install+=("$pkg")
+		done
 	else
 		# downgrade: packages in current but not in target,
 		# intersected with the install manifest so user-installed

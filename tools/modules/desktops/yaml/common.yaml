@@ -41,6 +41,9 @@ tiers:
       - gir1.2-notify-0.7
       # System summary. armbian-bsp-cli shows the Armbian penguin in it.
       - fastfetch
+      # APT frontend with parallel downloads. Rust build from armbian/external:
+      # one binary, no Python. No armhf, loong64 and jammy builds.
+      - nala
       - upower
       # Graphical first-run wizard (armbian/external). Runs only while
       # /root/.not_logged_in_yet exists. Not on bookworm, jammy, armhf, loong64.
@@ -282,8 +285,11 @@ releases:
     # VA-API drivers are in the Mesa driver package on resolute.
     packages_remove:
       - mesa-va-drivers
+  # Debian removed network-manager-vpnc after trixie.
   forky:
-    # network-manager-vpnc is removed from forky (testing).
+    packages_remove:
+      - network-manager-vpnc
+  sid:
     packages_remove:
       - network-manager-vpnc
   # armbian-firstrun-gui needs Rust 1.85. These releases have no build.
@@ -293,6 +299,8 @@ releases:
   jammy:
     packages_remove:
       - armbian-firstrun-gui
+      # No nala build for jammy.
+      - nala
 
 tier_overrides:
   minimal:
@@ -303,12 +311,17 @@ tier_overrides:
     # amd64 laptops: dual-GPU launch (switcheroo-control), Thunderbolt
     # devices (bolt), Intel thermal control (thermald). intel-lpmd: Intel
     # low power mode, only in the releases listed below.
+    #
+    # armbian-netbird: NetBird VPN client (armbian/external). amd64, arm64
+    # and riscv64. No jammy build. No bookworm and resolute riscv64 build.
     architectures:
-      amd64: { packages: [update-manager, software-properties-gtk, switcheroo-control, bolt, thermald] }
-      arm64: { packages: [update-manager, software-properties-gtk] }
+      amd64: { packages: [update-manager, software-properties-gtk, switcheroo-control, bolt, thermald, armbian-netbird] }
+      arm64: { packages: [update-manager, software-properties-gtk, armbian-netbird] }
+      riscv64: { packages: [armbian-netbird] }
       # armbian-firstrun-gui: no armhf and loong64 builds.
-      armhf: { packages_remove: [armbian-firstrun-gui] }
-      loong64: { packages_remove: [armbian-firstrun-gui] }
+      # nala: no armhf and loong64 builds. The release's nala is the Python one.
+      armhf: { packages_remove: [armbian-firstrun-gui, nala] }
+      loong64: { packages_remove: [armbian-firstrun-gui, nala] }
     releases:
       # software-properties-gtk imports UbuntuDrivers on Ubuntu. Without
       # ubuntu-drivers-common, Software & Updates and Additional Drivers
@@ -320,12 +333,13 @@ tier_overrides:
           # fastfetch: not in noble, and no riscv64 build in the Armbian beta repository.
           riscv64:  { packages_remove: [fastfetch] }
       resolute:
-        # armbian-firstrun-gui (apt.armbian.com) has no resolute/riscv64
-        # build yet. Transient: drop the riscv64 entry once published.
+        # No resolute/riscv64 build yet of armbian-firstrun-gui
+        # (apt.armbian.com) and nala (armbian/external). Transient: drop
+        # each package from the list when its own build is published.
         architectures:
           amd64:    { packages: [intel-lpmd, ubuntu-drivers-common] }
           arm64:    { packages: [ubuntu-drivers-common] }
-          riscv64:  { packages_remove: [armbian-firstrun-gui] }
+          riscv64:  { packages_remove: [armbian-firstrun-gui, nala, armbian-netbird] }
       bookworm:
         # fonts-ubuntu is an Ubuntu-only package; Debian doesn't
         # ship it. Strip it on every Debian release. The Ubuntu
@@ -337,6 +351,7 @@ tier_overrides:
           amd64:  { packages_remove: [fonts-ubuntu] }
           arm64:  { packages_remove: [fonts-ubuntu] }
           armhf:  { packages_remove: [fonts-ubuntu] }
+          riscv64: { packages_remove: [armbian-netbird] }
       trixie:
         architectures:
           amd64:    { packages_remove: [fonts-ubuntu] }
@@ -368,10 +383,10 @@ tier_overrides:
         # Jammy has no libcamera plugins for PipeWire and GStreamer.
         # fastfetch: not in jammy, and no riscv64 build in the Armbian beta repository.
         architectures:
-          amd64:    { packages_remove: [pipewire-libcamera, gstreamer1.0-libcamera] }
-          arm64:    { packages_remove: [pipewire-libcamera, gstreamer1.0-libcamera] }
+          amd64:    { packages_remove: [pipewire-libcamera, gstreamer1.0-libcamera, armbian-netbird] }
+          arm64:    { packages_remove: [pipewire-libcamera, gstreamer1.0-libcamera, armbian-netbird] }
           armhf:    { packages_remove: [pipewire-libcamera, gstreamer1.0-libcamera] }
-          riscv64:  { packages_remove: [pipewire-libcamera, gstreamer1.0-libcamera, fastfetch] }
+          riscv64:  { packages_remove: [pipewire-libcamera, gstreamer1.0-libcamera, fastfetch, armbian-netbird] }
   mid:
     # armbian-imager (apt.armbian.com) is only published for amd64
     # and arm64 — strip it on every other arch. Arch-wide so the
@@ -427,10 +442,22 @@ tier_overrides:
     #              (bookworm, jammy) still work, but we don't
     #              currently test armhf on those, so arch-wide is
     #              simpler than a per-release allow-list.
+    #
+    # discord: mirrored on apt.armbian.com for amd64 only. No sid build.
+    # Coding agents: Claude Code, the Claude app, Codex, OpenCode (Z.ai
+    # and other providers) and Pi. armbian/external builds them for amd64
+    # and arm64, on every release except jammy. Keep both lists the same.
     architectures:
+      amd64:
+        packages: [discord, claude-code, claude-desktop, codex, opencode, pi-coding-agent]
+      arm64:
+        packages: &coding_agents [claude-code, claude-desktop, codex, opencode, pi-coding-agent]
       riscv64:
         packages_remove: [code]
       armhf:
+        packages_remove: [code]
+      # No VS Code build for loong64.
+      loong64:
         packages_remove: [code]
     releases:
       bookworm:
@@ -460,7 +487,10 @@ tier_overrides:
         # this is a jammy-only hole. Strip on jammy/riscv64 so the
         # full-tier install doesn't fail with 'E: Unable to locate
         # package libreoffice'.
+        # No coding agents: armbian/external does not build for jammy.
         architectures:
+          amd64:    { packages_remove: *coding_agents }
+          arm64:    { packages_remove: *coding_agents }
           armhf:    { packages_remove: [thunderbird] }
           riscv64:  { packages_remove: [thunderbird, libreoffice, libreoffice-gtk3] }
       resolute:
@@ -478,6 +508,6 @@ tier_overrides:
         # vendor debs may break) — strip on amd64/arm64 here. armhf and
         # riscv64 already get `code` stripped arch-wide above.
         architectures:
-          amd64:    { packages_remove: [code] }
+          amd64:    { packages_remove: [code, discord] }
           arm64:    { packages_remove: [code] }
           armhf:    { packages_remove: [thunderbird] }

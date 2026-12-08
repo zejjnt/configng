@@ -136,3 +136,71 @@ DOS='{"partitiontable":{"label":"dos","partitions":[{"start":32768,"size":65536}
 	[ "$status" -eq 0 ]
 	[ -z "$output" ]
 }
+
+@test "clone copy: the first percentage comes before dd reports, once" {
+	blockdev() { :; }
+	stdbuf() { shift; "$@"; }
+	dd() { printf '%s\r' "0 bytes copied" "524288 bytes copied" "1048576 bytes copied" >&2; }
+	run install_clone_copy /dev/null /dev/null 1048576 1 0 90
+	[ "$status" -eq 0 ]
+	[ "$output" = $'0\n45\n90' ]
+}
+
+@test "clone copy: each percentage comes when dd reports it, not at the end" {
+	blockdev() { :; }
+	dd() { printf '%s\r' "524288 bytes copied" >&2; sleep 2; printf '%s\r' "1048576 bytes copied" >&2; }
+	# The real stdbuf: without it, tr buffers its output.
+	# The second line must come within 1 s: dd reports 45 % before its pause.
+	# The reader closes the pipe after two lines. The CI runner ignores SIGPIPE:
+	# the next echo then prints a write error to stderr. Drop it.
+	first_two() { install_clone_copy /dev/null /dev/null 1048576 1 0 90 2>/dev/null | { read -r a; read -r -t 1 b; echo "$a $b"; }; }
+	run first_two
+	[ "$output" = "0 45" ]
+}
+
+# A GPT source of 8 MiB, copied up to its last partition to <size>: the copy names
+# the last sector of the source.
+_gpt_copy() {
+	command -v sfdisk >/dev/null || skip "sfdisk not available"
+	src="$BATS_TEST_TMPDIR/src.img" img="$BATS_TEST_TMPDIR/dst.img"
+	truncate -s 8M "$src"
+	printf 'label: gpt\nstart=2048, size=2048, type=uefi\nstart=4096, size=2048, type=linux\n' | sfdisk -q "$src"
+	truncate -s "$1" "$img"
+	dd if="$src" of="$img" bs=512 count=6144 conv=notrunc 2>/dev/null
+	blockdev() {
+		case "$1" in
+			--getss) echo 512 ;;
+			--getsz) echo $(($(stat -c %s "${@: -1}") / 512)) ;;
+		esac
+	}
+}
+
+@test "clone table: the GPT ends at the last sector of a smaller target" {
+	local src img
+	_gpt_copy 4M
+	[ "$(install_gpt_alt_lba "$img")" = 16383 ]
+	install_clone_fix_table "$src" "$img" gpt
+	[ "$(install_gpt_alt_lba "$img")" = 8191 ]
+	# The same partitions and IDs.
+	[ "$(sfdisk -d "$src" | grep -E 'label-id|start=' | sed 's|^[^ ]*img||')" = "$(sfdisk -d "$img" | grep -E 'label-id|start=' | sed 's|^[^ ]*img||')" ]
+}
+
+@test "clone table: the GPT ends at the last sector of a bigger target" {
+	local src img
+	_gpt_copy 12M
+	install_clone_fix_table "$src" "$img" gpt
+	[ "$(install_gpt_alt_lba "$img")" = 24575 ]
+}
+
+@test "clone table: a lost GPT write is an error, after a second write" {
+	local src img
+	_gpt_copy 4M
+	INSTALL_LOG="$BATS_TEST_TMPDIR/install.log"
+	sfdisk() {
+		if [[ "$1" == -d ]]; then command sfdisk "$@"; else cat >/dev/null; echo write >>"$BATS_TEST_TMPDIR/tries"; fi
+	}
+	run install_clone_fix_table "$src" "$img" gpt
+	[ "$status" -eq "$INSTALL_EX_PARTITION" ]
+	[ "$(wc -l <"$BATS_TEST_TMPDIR/tries")" -eq 2 ]
+	grep -q "can be faulty" "$INSTALL_LOG"
+}
