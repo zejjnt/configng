@@ -808,6 +808,9 @@ function _module_desktops_switch_unused() {
 	fi
 	mapfile -t cand < <(awk 'NF { sub(/:.*/, ""); print }' <<< "$raw")
 	mapfile -t cand < <(_module_desktops_without_network "${cand[@]}")
+	# Fonts stay: every program uses them, also the old session that still
+	# runs during the background remove. Its text turns to boxes without them.
+	mapfile -t cand < <(printf '%s\n' "${cand[@]}" | grep -v '^fonts-')
 	# dpkg-query without names lists all packages.
 	[[ ${#cand[@]} -gt 0 ]] || return 0
 	# Only the installed packages. dpkg-query exits 1 for unknown packages; a
@@ -994,6 +997,62 @@ function _module_desktops_switch_or_replace() {
 			break
 		done
 	done
+}
+
+#
+# switch: session $1 is the default session of every account. GDM, SDDM and
+# LightDM start the last session of a user: without this, the old desktop,
+# which the background remove takes from under it.
+#
+function _module_desktops_switch_session() {
+	local session="$1" user uid home f tmp path
+	path="/usr/share/wayland-sessions/${session}.desktop"
+	[[ -e "$path" ]] || path="/usr/share/xsessions/${session}.desktop"
+	[[ -e "$path" ]] || return 0
+	while IFS=: read -r user _ uid _ _ home _; do
+		[[ "$uid" =~ ^[0-9]+$ ]] && (( uid >= 1000 && uid < 60000 )) || continue
+		# AccountsService: Session (new key) and XSession, in section [User].
+		f="/var/lib/AccountsService/users/${user}"
+		if [[ -f "$f" ]]; then
+			tmp=$(awk -v s="$session" '
+				function add() { if (!a) print "Session=" s; if (!b) print "XSession=" s; a = b = 1 }
+				/^\[/ { if (sec == "User") add(); sec = substr($0, 2, length($0) - 2); if (sec == "User") seen = 1; print; next }
+				sec == "User" && /^Session=/ { print "Session=" s; a = 1; next }
+				sec == "User" && /^XSession=/ { print "XSession=" s; b = 1; next }
+				{ print }
+				END { if (sec == "User") add(); else if (!seen) { print "[User]"; add() } }' "$f") &&
+				printf '%s\n' "$tmp" > "$f"
+		elif [[ -d /var/lib/AccountsService/users ]]; then
+			printf '[User]\nSession=%s\nXSession=%s\n' "$session" "$session" > "$f"
+		fi
+		# ~/.dmrc of LightDM, as the user: the home belongs to the user, who
+		# can swap the file for a link between a check and a write by root.
+		f="${home}/.dmrc"
+		if [[ -f "$f" ]]; then
+			runuser -u "$user" -- sh -c 'tmp=$(awk -v s="$1" "/^Session=/ { print \"Session=\" s; d = 1; next } { print } END { if (!d) print \"Session=\" s }" "$2") &&
+				printf "%s\n" "$tmp" > "$2"' _ "$session" "$f" 2> /dev/null
+		fi
+	done < /etc/passwd
+	# SDDM: one last session for all users, as the path of the session file.
+	# As the user sddm, which owns the directory: root does not follow a link
+	# there. A new file replaces state.conf, also when root owns it.
+	if [[ -d /var/lib/sddm ]] && id -u sddm > /dev/null 2>&1; then
+		runuser -u sddm -- sh -c '
+			f="$3/state.conf"
+			[ ! -e "$f" ] || [ -r "$f" ] || exit 0
+			t=$(mktemp "$3/.state.XXXXXX") || exit 0
+			if { [ ! -e "$f" ] || cat "$f"; } | awk -v s="$1" "$2" > "$t" && chmod 644 "$t" && mv -f "$t" "$f"; then
+				exit 0
+			fi
+			rm -f "$t"' _ "$path" '
+			/^\[/ { if (sec == "Last" && !d) print "Session=" s; sec = substr($0, 2, length($0) - 2); if (sec == "Last") seen = 1; print; next }
+			sec == "Last" && /^Session=/ { print "Session=" s; d = 1; next }
+			{ print }
+			END { if (sec == "Last" && !d) print "Session=" s; else if (!seen) { print "[Last]"; print "Session=" s } }' /var/lib/sddm 2> /dev/null
+	fi
+	# A running accounts-daemon keeps the old values in memory.
+	_desktop_in_container || systemctl try-restart accounts-daemon.service 2> /dev/null
+	return 0
 }
 
 #
@@ -1356,13 +1415,31 @@ function module_desktops() {
 				# would otherwise pin to graphical.target with a broken
 				# DM and the user gets a black screen.
 				if ! _desktop_in_container; then
+					# Auto-login for the first desktop, or when another desktop
+					# has it. Manual login on another desktop stays manual.
+					local auto_login=1 t o
+					for t in /etc/armbian/desktop/*.tier; do
+						[[ -f "$t" ]] || continue
+						o=$(basename "$t" .tier)
+						[[ "$o" != "$de" ]] || continue
+						# A subshell: login parses other YAML files.
+						if (module_desktops login de="$o" > /dev/null 2>&1); then
+							auto_login=1
+							break
+						fi
+						auto_login=0
+					done
 					for dm in gdm3 lightdm sddm; do
 						systemctl is-active --quiet "$dm" 2>/dev/null && systemctl stop "$dm" 2>/dev/null
 					done
+					# The new desktop is the default session before the greeter starts.
+					_module_desktops_switch_session "${DESKTOP_SESSION:-$de}"
 					if systemctl start display-manager 2>/dev/null \
 						|| systemctl start "$DESKTOP_DM" 2>/dev/null; then
 						systemctl set-default graphical.target 2>/dev/null || true
-						module_desktops auto de="$de"
+						if (( auto_login )); then
+							module_desktops auto de="$de"
+						fi
 					else
 						echo "Warning: ${DESKTOP_DM} did not start; leaving default.target unchanged" >&2
 					fi
@@ -2145,10 +2222,14 @@ function module_desktops() {
 			# The packages of the new desktop. Read after the install:
 			# install and set-tier parse other YAML files.
 			module_desktop_yamlparse "$de" "$(dpkg --print-architecture)" "$DISTROID" "$tier" || return 1
-			local new_dm="$DESKTOP_DM"
+			local new_dm="$DESKTOP_DM" new_session="${DESKTOP_SESSION:-$de}"
 			local -a new_pkgs=()
 			read -r -a new_pkgs <<< "$DESKTOP_PACKAGES"
 			[[ -n "$new_dm" && "$new_dm" != none ]] && new_pkgs+=("$new_dm")
+			# The session of the new desktop, before the old one goes: its file
+			# exists only after the install. With stage=install, also before
+			# armbian-desktop-switch starts the display manager.
+			[[ "$stage" == remove ]] || _module_desktops_switch_session "$new_session"
 			if [[ "$stage" == install ]]; then
 				pkg_clean
 				echo "Installed ${de}. Display manager: ${new_dm:-none}"

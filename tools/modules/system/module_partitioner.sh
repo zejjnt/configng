@@ -393,15 +393,24 @@ partitioner_crypt_tui() {
 		return 0
 	fi
 	INSTALL_IMAGE_DECRYPT=no
-	unlock=$(dialog_menu " $title " "\nHow does the root unlock at boot?" 0 76 4 -- \
-		passphrase "Type the passphrase at the console" \
-		ssh "Type the passphrase at the console or over SSH" \
-		auto "Keyfile in /boot: no protection if the disk is stolen")
+	local -a umenu=(passphrase "Type the passphrase at the console"
+		ssh "Type the passphrase at the console or over SSH")
+	install_security_key_supported && umenu+=(key "Touch a FIDO2 security key, with a recovery key")
+	umenu+=(auto "Keyfile in /boot: no protection if the disk is stolen")
+	unlock=$(dialog_menu " $title " "\nHow does the root unlock at boot?" 0 76 4 -- "${umenu[@]}")
 	[[ -n "$unlock" ]] || return 1
 	CRYPTROOT_ENABLE=yes
 	CRYPTROOT_AUTOUNLOCK=no
 	CRYPTROOT_SSH_UNLOCK=no
-	if [[ "$unlock" == auto ]]; then
+	CRYPTROOT_SECURITY_KEY=no
+	if [[ "$unlock" == key ]]; then
+		# The key replaces the install keyfile: no passphrase.
+		while ! install_security_key_present; do
+			dialog_yesno " $title " "\nInsert the security key." "Retry" "Cancel" 8 50 || return 1
+		done
+		CRYPTROOT_SECURITY_KEY=yes
+		CRYPTROOT_AUTOUNLOCK=yes
+	elif [[ "$unlock" == auto ]]; then
 		CRYPTROOT_AUTOUNLOCK=yes
 	else
 		while :; do
@@ -428,8 +437,52 @@ partitioner_crypt_tui() {
 		dialog_msgbox " $title " "\nThe packages for an encrypted root are not installed."
 		return 1
 	fi
-	export CRYPTROOT_ENABLE CRYPTROOT_PASSPHRASE CRYPTROOT_AUTOUNLOCK CRYPTROOT_SSH_UNLOCK CRYPTROOT_SSH_UNLOCK_PORT CRYPTROOT_SSH_UNLOCK_KEYS CRYPTROOT_MAPPER CRYPTROOT_PARAMETERS
+	export CRYPTROOT_ENABLE CRYPTROOT_PASSPHRASE CRYPTROOT_AUTOUNLOCK CRYPTROOT_SSH_UNLOCK CRYPTROOT_SSH_UNLOCK_PORT CRYPTROOT_SSH_UNLOCK_KEYS CRYPTROOT_MAPPER CRYPTROOT_PARAMETERS CRYPTROOT_SECURITY_KEY
 	return 0
+}
+
+# Gauge input filter: "touch <step>" lines of the engine become gauge text.
+# <prompt> is the normal text. Percentages pass.
+partitioner_gauge_touch() {
+	local prompt="$1" pct=0 l
+	while IFS= read -r l; do
+		case "$l" in
+			"touch create") printf 'XXX\n%s\n\nTouch the security key: it makes the disk key.\nXXX\n' "$pct" ;;
+			"touch confirm") printf 'XXX\n%s\n\nTouch the security key again: it confirms the disk key.\nXXX\n' "$pct" ;;
+			"touch done") printf 'XXX\n%s\n%s\nXXX\n' "$pct" "$prompt" ;;
+			*) [[ "$l" =~ ^[0-9]+$ ]] && pct="$l"; printf '%s\n' "$l" ;;
+		esac
+	done
+}
+
+# After an install with a security key: show the recovery key from <file>
+# (line 1: key, line 2: LUKS UUID), and offer a recovery key file on a USB stick.
+partitioner_recovery_tui() {
+	local title="$1" file="$2" rk uuid dev usb name line
+	local -a menu=()
+	{ IFS= read -r rk; IFS= read -r uuid; } <"$file"
+	[[ -n "$rk" ]] || return 0
+	dialog_msgbox " $title " "\nWrite down this recovery key. It unlocks the disk without the security key:\n\n  \Zb$rk\Zn\n\nAt boot, press Enter instead of a touch to type it." 13 72
+	dev="$(blkid -U "$uuid" 2>/dev/null)" || return 0
+	while :; do
+		menu=()
+		# Tab is IFS whitespace: read would merge the empty label field.
+		while IFS= read -r line; do
+			usb="${line%%$'\t'*}" name="${line#*$'\t'}" name="${name%%$'\t'*}"
+			[[ -n "$usb" ]] && menu+=("$usb" "${name:-USB stick}")
+		done < <(install_recovery_usb_list)
+		if [[ ${#menu[@]} -eq 0 ]]; then
+			dialog_yesno " $title " "\nA USB stick with a recovery key file unlocks the disk without typing.\n\nInsert a FAT or exFAT USB stick, or skip." "Retry" "Skip" 11 64 || return 0
+			continue
+		fi
+		usb=$(dialog_menu " $title " "\nWrite a recovery key file to a USB stick? It unlocks the disk without the security key." 0 76 6 -- "${menu[@]}") || return 0
+		[[ -n "$usb" ]] || return 0
+		if name=$(CRYPTROOT_RECOVERY_KEY="$rk" install_recovery_usb "$dev" "$usb" 2>&1); then
+			dialog_msgbox " $title " "\n$usb has the recovery key file $name.\n\nKeep the stick safe: it unlocks the disk." 10 64
+			return 0
+		fi
+		dialog_yesno " $title " "\n$name" "Retry" "Skip" 10 64 || return 0
+	done
 }
 
 # ---- interactive TUI --------------------------------------------------------
@@ -589,6 +642,11 @@ partitioner_tui() {
 
 	# 5) run - pipe the transfer percentage into a gauge, capture the real rc.
 	local rc_file; rc_file="$(mktemp)"
+	local gauge_text="\nInstalling to /dev/$disk - please wait..." rk_file=""
+	if [[ "${CRYPTROOT_SECURITY_KEY:-no}" == yes ]]; then
+		rk_file="$(umask 077; mktemp)"
+		export CRYPTROOT_RECOVERY_KEY_FILE="$rk_file" INSTALL_KEY_EVENTS=1
+	fi
 	{
 		if [[ "$boot" == uefi-dualboot ]]; then
 			install_run_dualboot "/dev/$disk" "$fs" "$INSTALL_EXCLUDE" "$want_bytes" "$replace_part"
@@ -601,8 +659,13 @@ partitioner_tui() {
 			install_run_scenario "$boot" "/dev/$disk" "$fs" "$INSTALL_EXCLUDE"
 		fi
 		echo "$?" >"$rc_file"
-	} 2>>"$INSTALL_LOG" | dialog_gauge " $title " "\nInstalling to /dev/$disk - please wait..." 10 74
+	} 2>>"$INSTALL_LOG" | partitioner_gauge_touch "$gauge_text" | dialog_gauge " $title " "$gauge_text" 10 74
 	local rc; rc="$(cat "$rc_file")"; rm -f "$rc_file"
+	if [[ -n "$rk_file" ]]; then
+		[[ "$rc" == 0 ]] && partitioner_recovery_tui "$title" "$rk_file"
+		shred -u "$rk_file" 2>/dev/null || rm -f "$rk_file"
+		unset CRYPTROOT_RECOVERY_KEY_FILE INSTALL_KEY_EVENTS
+	fi
 
 	if [[ "$rc" == "0" && "$boot" == standalone ]]; then
 		dialog_msgbox " $title " "\nInstallation to /dev/$disk finished successfully.\n\nKeep the current boot media in place: ${BOOTLOADER_NAME:-u-boot} stays there and loads the system from /dev/$disk. Reboot when ready."
@@ -788,7 +851,8 @@ partitioner_cli_install() {
 	# The crypt flags set the build framework's CRYPTROOT_* switches; those
 	# can also come from the environment.
 	# --progress: stdout carries only the percentages, one per line, as clone
-	# --progress. The other messages go to stderr.
+	# --progress. With --security-key, also "touch create|confirm|done" lines.
+	# The other messages go to stderr.
 	local target="" boot="" fs="" assume_yes=0 size_gib=0 pwfile="" replace="" info=1
 	INSTALL_LOG="/var/log/armbian-install.log"
 	while [[ $# -gt 0 ]]; do
@@ -802,7 +866,8 @@ partitioner_cli_install() {
 			--no-encrypt) CRYPTROOT_ENABLE=no INSTALL_IMAGE_DECRYPT=yes; shift ;;
 			--autounlock) CRYPTROOT_AUTOUNLOCK=yes; shift ;;
 			--ssh-unlock) CRYPTROOT_SSH_UNLOCK=yes; shift ;;
-			--passphrase-file|--ssh-unlock-port|--ssh-unlock-keys|--mapper|--luks-params)
+			--security-key) CRYPTROOT_SECURITY_KEY=yes; shift ;;
+			--passphrase-file|--ssh-unlock-port|--ssh-unlock-keys|--mapper|--luks-params|--recovery-key-file)
 				[[ $# -ge 2 ]] || { echo "armbian-install: $1 requires a value" >&2; return "$INSTALL_EX_USAGE"; }
 				case "$1" in
 					--passphrase-file) pwfile="$2" ;;
@@ -810,14 +875,19 @@ partitioner_cli_install() {
 					--ssh-unlock-keys) CRYPTROOT_SSH_UNLOCK_KEYS="$2" ;;
 					--mapper)          CRYPTROOT_MAPPER="$2" ;;
 					--luks-params)     CRYPTROOT_PARAMETERS="$2" ;;
+					--recovery-key-file) CRYPTROOT_RECOVERY_KEY_FILE="$2" ;;
 				esac
 				shift 2 ;;
-			--progress) info=2; shift ;;
+			--progress) info=2; INSTALL_KEY_EVENTS=1; shift ;;
 			--yes|-y) assume_yes=1; shift ;;
 			*) echo "armbian-install: unknown argument '$1'" >&2; return "$INSTALL_EX_USAGE" ;;
 		esac
 	done
 
+	if [[ "${CRYPTROOT_SECURITY_KEY:-no}" == yes && "${CRYPTROOT_ENABLE:-no}" != yes ]]; then
+		echo "armbian-install: --security-key needs --encrypt" >&2
+		return "$INSTALL_EX_USAGE"
+	fi
 	[[ -b "$target" ]] || { echo "armbian-install: --target must be a block device" >&2; return "$INSTALL_EX_NODEV"; }
 	# Default: btrfs when the install clones the btrfs root image of a live ISO, else ext4.
 	if [[ -z "$fs" ]]; then
@@ -845,7 +915,7 @@ partitioner_cli_install() {
 				return "$INSTALL_EX_USAGE"
 			fi
 		fi
-		export CRYPTROOT_ENABLE CRYPTROOT_PASSPHRASE CRYPTROOT_AUTOUNLOCK CRYPTROOT_SSH_UNLOCK CRYPTROOT_SSH_UNLOCK_PORT CRYPTROOT_SSH_UNLOCK_KEYS CRYPTROOT_MAPPER CRYPTROOT_PARAMETERS
+		export CRYPTROOT_ENABLE CRYPTROOT_PASSPHRASE CRYPTROOT_AUTOUNLOCK CRYPTROOT_SSH_UNLOCK CRYPTROOT_SSH_UNLOCK_PORT CRYPTROOT_SSH_UNLOCK_KEYS CRYPTROOT_MAPPER CRYPTROOT_PARAMETERS CRYPTROOT_SECURITY_KEY CRYPTROOT_RECOVERY_KEY_FILE
 	fi
 	# The checks and the engine use kernel names, so resolve /dev/disk/by-id
 	# or by-path links.
@@ -943,6 +1013,9 @@ partitioner_cli_install() {
 	fi
 	local rc=$?
 	[[ "$rc" == 0 ]] && echo "Done." >&"$info" || echo "Failed (code $rc). See ${INSTALL_LOG:-install log}." >&2
+	if [[ "$rc" == 0 && -n "${INSTALL_RECOVERY_KEY:-}" && -z "${CRYPTROOT_RECOVERY_KEY_FILE:-}" ]]; then
+		echo "Recovery key (it unlocks without the security key, keep it safe): $INSTALL_RECOVERY_KEY" >&2
+	fi
 	return "$rc"
 }
 
@@ -1143,6 +1216,32 @@ partitioner_api() {
 			fi
 			[[ "$boot" == uefi ]] && uefi=1
 			install_plan_layout "$boot" "$fs" "$uefi" "$cap" "$sec" 0 "" "$crypt" ;;
+		recovery-usb-list)
+			# TSV: the USB stick partitions for a recovery key file (path, label, bytes).
+			install_recovery_usb_list ;;
+		recovery-usb)
+			# --luks <device|UUID=x> --usb <partition>, recovery key on stdin or in CRYPTROOT_RECOVERY_KEY.
+			# Prints the name of the key file.
+			local ru_luks="" ru_usb="" ru_use="usage: armbian-install --api recovery-usb --luks <device|UUID=x> --usb <partition>"
+			while [[ $# -gt 0 ]]; do
+				case "$1" in
+					--luks) [[ $# -ge 2 ]] || { echo "$ru_use" >&2; return "$INSTALL_EX_USAGE"; }; ru_luks="$2"; shift 2 ;;
+					--usb)  [[ $# -ge 2 ]] || { echo "$ru_use" >&2; return "$INSTALL_EX_USAGE"; }; ru_usb="$2";  shift 2 ;;
+					*) echo "armbian-install: unknown argument '$1'" >&2; return "$INSTALL_EX_USAGE" ;;
+				esac
+			done
+			[[ -n "$ru_luks" && -n "$ru_usb" ]] || { echo "$ru_use" >&2; return "$INSTALL_EX_USAGE"; }
+			# The key from stdin, not from the command line: a shell history keeps that.
+			# On a terminal: ask, without an echo.
+			if [[ -z "${CRYPTROOT_RECOVERY_KEY:-}" ]]; then
+				if [[ -t 0 ]]; then
+					IFS= read -rsp "Recovery key: " CRYPTROOT_RECOVERY_KEY; echo >&2
+				else
+					IFS= read -r CRYPTROOT_RECOVERY_KEY || [[ -n "${CRYPTROOT_RECOVERY_KEY:-}" ]]
+				fi
+			fi
+			[[ "$ru_luks" == UUID=* ]] && ru_luks="$(blkid -U "${ru_luks#UUID=}")"
+			install_recovery_usb "$ru_luks" "$ru_usb" ;;
 		clone-boot)
 			# Can a clone start from --target on its own: yes, spi (with clone --spi) or no.
 			[[ "${1:-}" == --target && -n "${2:-}" ]] || { echo "usage: armbian-install --api clone-boot --target /dev/X" >&2; return "$INSTALL_EX_USAGE"; }
@@ -1209,11 +1308,15 @@ partitioner_api_options() {
 	[[ -d /sys/firmware/efi ]] && install_disk_has_bitlocker "$target" && bitlocker=true
 	[[ " ${modes[*]} " == *" uefi-dualboot "* ]] && dualboot="$(partitioner_api_dualboot "$target")"
 
+	local security_key=false
+	install_security_key_supported && security_key=true
 	jq -n --arg target "$target" --arg role "$role" --arg error "$error" \
+		--argjson security_key "$security_key" \
 		--argjson size "$(blockdev --getsize64 "$target" 2>/dev/null || echo 0)" \
 		--argjson modes "$modes_json" --argjson bitlocker "$bitlocker" --argjson dualboot "$dualboot" \
 		'{target: $target, role: $role, size: $size, error: $error, modes: $modes,
-			fs: $ARGS.positional, bitlocker: $bitlocker, dualboot: $dualboot}' --args "${fs[@]}"
+			fs: $ARGS.positional, bitlocker: $bitlocker, dualboot: $dualboot,
+			security_key: $security_key}' --args "${fs[@]}"
 }
 
 # The dual-boot facts of a disk with Windows, as JSON. min_new_mib is the
@@ -1289,7 +1392,8 @@ partitioner_help() {
 	             uefi-dualboot only: install in place of these adjacent
 	             partitions of another Linux install (erased); Windows is
 	             not changed
-	    --progress  only the percentages on stdout, one per line;
+	    --progress  only the percentages on stdout, one per line, and with
+	                --security-key "touch create|confirm|done" lines;
 	                the other messages go to stderr
 	    --yes    required to actually modify the target
 
@@ -1305,6 +1409,18 @@ partitioner_help() {
 	    --ssh-unlock-keys <file>  CRYPTROOT_SSH_UNLOCK_KEYS (default /root/.ssh/authorized_keys)
 	    --mapper <name>           CRYPTROOT_MAPPER (default armbian-root)
 	    --luks-params "<opts>"    CRYPTROOT_PARAMETERS (default --pbkdf pbkdf2)
+	    --security-key            CRYPTROOT_SECURITY_KEY=yes: a FIDO2 security key
+	                              (touch) unlocks the root; with --autounlock no
+	                              keyfile stays. Prints a recovery key.
+	    --recovery-key-file <file>  CRYPTROOT_RECOVERY_KEY_FILE: write the
+	                              recovery key there, not to stderr
+
+	Recovery key file on a USB stick (the boot uses it without the security key):
+	  armbian-install --api recovery-usb-list
+	  armbian-install --api recovery-usb --luks UUID=<uuid> --usb /dev/sdX1
+	  (it asks for the recovery key, or reads it from stdin; a new stick
+	  revokes the older ones)
+	A lost recovery key: systemd-cryptenroll --wipe-slot=recovery <device>
 
 	Encrypted NVMe install, passphrase asked:
 	  armbian-install --target /dev/nvme0n1 --boot spi --fs ext4 --encrypt --yes

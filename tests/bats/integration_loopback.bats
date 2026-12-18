@@ -34,6 +34,8 @@ teardown() {
 	for d in nr/boot nr/media/boot-media cur/boot old cur top; do
 		mountpoint -q "$BATS_TEST_TMPDIR/$d" 2>/dev/null && umount "$BATS_TEST_TMPDIR/$d"
 	done
+	mountpoint -q "$BATS_TEST_TMPDIR/stick" 2>/dev/null && umount "$BATS_TEST_TMPDIR/stick"
+	[[ -n "${BATS_STICK:-}" ]] && losetup -d "$BATS_STICK" 2>/dev/null
 	[[ -n "${LOOP:-}" ]] && losetup -d "$LOOP" 2>/dev/null || true
 }
 
@@ -444,6 +446,131 @@ _crypt_teardown() {
 	grep -qx "$CRYPTROOT_MAPPER UUID=$(blkid -s UUID -o value "$part") /etc/rootfs.key luks,initramfs" "$ROOTFS/etc/crypttab"
 	grep -qx 'KEYFILE_PATTERN=/etc/rootfs.key' "$ROOTFS/etc/cryptsetup-initramfs/conf-hook"
 	grep -qx 'UMASK=0077' "$ROOTFS/etc/initramfs-tools/conf.d/key-umask.conf"
+}
+
+@test "loopback crypt: security key - a recovery key replaces the keyfile, crypttab asks" {
+	_crypt_setup
+	CRYPTROOT_AUTOUNLOCK=yes
+	CRYPTROOT_SECURITY_KEY=yes
+	CRYPTROOT_RECOVERY_KEY_FILE="$BATS_TEST_TMPDIR/recovery"
+	# An older file readable by all: the new one must be private all the same.
+	install -m 644 /dev/null "$CRYPTROOT_RECOVERY_KEY_FILE"
+	# No key in the test: the enrollment succeeds without a touch.
+	systemd-cryptenroll() { return 0; }
+	local plan part; plan="$(install_plan_layout uefi ext4 1 $((8*1024*1024*1024)) 512 0 "" 1)"
+	install_apply_partitions "$LOOP" "$plan" >/dev/null
+	part="${LOOP}p3"
+	run install_crypt_format "$part" "$BATS_TEST_TMPDIR/key"
+	[ "$status" -eq 0 ] || { _crypt_teardown; false; }
+	run install_crypt_configure_target "$ROOTFS" "$part" "$BATS_TEST_TMPDIR/key"
+	# Line 1 the recovery key, line 2 the LUKS UUID.
+	local rk ruuid; { read -r rk; read -r ruuid; } <"$BATS_TEST_TMPDIR/recovery"
+	local opens_rk=0 opens_key=0
+	printf '%s' "$rk" | cryptsetup open --test-passphrase --key-file - "$part" && opens_rk=1
+	local rk_slot rk_token
+	rk_slot="$(printf '%s' "$rk" | LC_ALL=C cryptsetup open --test-passphrase -v --key-file - "$part" 2>&1 | sed -n 's/^Key slot \([0-9]*\) unlocked.*/\1/p')"
+	rk_token="$(install_luks_slots_of_type "$part" systemd-recovery | cut -d' ' -f2)"
+	cryptsetup open --test-passphrase --key-file "$BATS_TEST_TMPDIR/key" "$part" 2>/dev/null && opens_key=1
+	_crypt_teardown
+	[ "$status" -eq 0 ]
+	[[ "$rk" =~ ^[0-9]{5}(-[0-9]{5}){7}$ ]]
+	[ "$ruuid" = "$(blkid -s UUID -o value "$part")" ]
+	[ "$(stat -c %a "$BATS_TEST_TMPDIR/recovery")" = 600 ]
+	[ "$opens_rk" = 1 ]
+	[ "$opens_key" = 0 ]
+	[ ! -e "$ROOTFS/etc/rootfs.key" ]
+	grep -qx "$CRYPTROOT_MAPPER UUID=$(blkid -s UUID -o value "$part") none luks,initramfs" "$ROOTFS/etc/crypttab"
+	[ -f "$ROOTFS/etc/armbian/luks-own-volume-key" ]
+	# The recovery key slot carries a systemd-recovery token.
+	[ "$rk_token" = "$rk_slot" ]
+}
+
+@test "loopback crypt: recovery USB - a key file on the stick opens the root" {
+	_crypt_setup
+	command -v mkfs.vfat >/dev/null || skip "mkfs.vfat not available"
+	CRYPTROOT_PASSPHRASE="11111-22222"
+	local plan part stick; plan="$(install_plan_layout uefi ext4 1 $((8*1024*1024*1024)) 512 0 "" 1)"
+	install_apply_partitions "$LOOP" "$plan" >/dev/null
+	part="${LOOP}p3"
+	run install_crypt_format "$part" "$BATS_TEST_TMPDIR/key"
+	cryptsetup close "$INSTALL_CRYPT_OPEN"
+	truncate -s 64M "$BATS_TEST_TMPDIR/stick.img"
+	mkfs.vfat "$BATS_TEST_TMPDIR/stick.img" >/dev/null
+	stick="$(losetup -f --show "$BATS_TEST_TMPDIR/stick.img")"
+	# teardown detaches it also when an assertion fails.
+	BATS_STICK="$stick"
+	install_recovery_usb_list() { printf '%s\tSTICK\t1\n' "$stick"; }
+	CRYPTROOT_RECOVERY_KEY="11111-22222" run install_recovery_usb "$part" "$stick"
+	local name="armbian-recovery-$(cryptsetup luksUUID "$part" | cut -c1-8).key" opens=0 mnt
+	mnt="$BATS_TEST_TMPDIR/stick"; mkdir -p "$mnt"; mount -o ro "$stick" "$mnt"
+	cryptsetup open --test-passphrase --key-file "$mnt/$name" "$part" && opens=1
+	umount "$mnt"
+	_crypt_teardown
+	[ "$status" -eq 0 ]
+	[ "$output" = "$name" ]
+	[ "$opens" = 1 ]
+}
+
+@test "loopback crypt: security key - systemd-cryptenroll --wipe-slot=recovery revokes the recovery key" {
+	_crypt_setup
+	command -v systemd-cryptenroll >/dev/null || skip "systemd-cryptenroll not available"
+	CRYPTROOT_SECURITY_KEY=yes
+	CRYPTROOT_PASSPHRASE="pass-phrase"
+	CRYPTROOT_RECOVERY_KEY_FILE="$BATS_TEST_TMPDIR/recovery"
+	# No key in the test: the FIDO2 enrollment succeeds without a touch.
+	systemd-cryptenroll() { return 0; }
+	local plan part; plan="$(install_plan_layout uefi ext4 1 $((8*1024*1024*1024)) 512 0 "" 1)"
+	install_apply_partitions "$LOOP" "$plan" >/dev/null
+	part="${LOOP}p3"
+	run install_crypt_format "$part" "$BATS_TEST_TMPDIR/key"
+	[ "$status" -eq 0 ] || { _crypt_teardown; false; }
+	local rk before=0 after=0 pass=0
+	read -r rk <"$BATS_TEST_TMPDIR/recovery"
+	printf '%s' "$rk" | cryptsetup open --test-passphrase --key-file - "$part" && before=1
+	printf '%s' "$CRYPTROOT_PASSPHRASE" >"$BATS_TEST_TMPDIR/pw"
+	unset -f systemd-cryptenroll
+	systemd-cryptenroll --unlock-key-file="$BATS_TEST_TMPDIR/pw" --wipe-slot=recovery "$part"
+	printf '%s' "$rk" | cryptsetup open --test-passphrase --key-file - "$part" && after=1
+	cryptsetup open --test-passphrase --key-file "$BATS_TEST_TMPDIR/pw" "$part" && pass=1
+	_crypt_teardown
+	[ "$before" = 1 ]
+	[ "$after" = 0 ]
+	[ "$pass" = 1 ]
+}
+
+@test "loopback crypt: recovery USB - a new stick revokes the older one" {
+	_crypt_setup
+	command -v mkfs.vfat >/dev/null || skip "mkfs.vfat not available"
+	CRYPTROOT_PASSPHRASE="11111-22222"
+	local plan part stick; plan="$(install_plan_layout uefi ext4 1 $((8*1024*1024*1024)) 512 0 "" 1)"
+	install_apply_partitions "$LOOP" "$plan" >/dev/null
+	part="${LOOP}p3"
+	run install_crypt_format "$part" "$BATS_TEST_TMPDIR/key"
+	cryptsetup close "$INSTALL_CRYPT_OPEN"
+	truncate -s 64M "$BATS_TEST_TMPDIR/stick.img"
+	mkfs.vfat "$BATS_TEST_TMPDIR/stick.img" >/dev/null
+	stick="$(losetup -f --show "$BATS_TEST_TMPDIR/stick.img")"
+	BATS_STICK="$stick"
+	install_recovery_usb_list() { printf '%s\tSTICK\t1\n' "$stick"; }
+	local name="armbian-recovery-$(cryptsetup luksUUID "$part" | cut -c1-8).key" mnt="$BATS_TEST_TMPDIR/stick"
+	mkdir -p "$mnt"
+	CRYPTROOT_RECOVERY_KEY="11111-22222" run install_recovery_usb "$part" "$stick"
+	local first="$status"
+	# The first stick: keep a copy of its file, as the one that gets lost.
+	mount -o ro "$stick" "$mnt"; cp "$mnt/$name" "$BATS_TEST_TMPDIR/lost.key"; umount "$mnt"
+	CRYPTROOT_RECOVERY_KEY="11111-22222" run install_recovery_usb "$part" "$stick"
+	local second="$status" opens_old=0 opens_new=0 tokens
+	mount -o ro "$stick" "$mnt"
+	cryptsetup open --test-passphrase --key-file "$BATS_TEST_TMPDIR/lost.key" "$part" && opens_old=1
+	cryptsetup open --test-passphrase --key-file "$mnt/$name" "$part" && opens_new=1
+	umount "$mnt"
+	tokens="$(install_luks_slots_of_type "$part" armbian-recovery-usb | wc -l)"
+	_crypt_teardown
+	[ "$first" -eq 0 ]
+	[ "$second" -eq 0 ]
+	[ "$opens_old" = 0 ]
+	[ "$opens_new" = 1 ]
+	[ "$tokens" = 1 ]
 }
 
 @test "crypt target: a copy of an encrypted system loses its crypt entries and image key" {
